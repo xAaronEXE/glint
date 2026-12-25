@@ -1,0 +1,1003 @@
+use crate::audio::{start_audio, AudioOptions};
+use crate::clips::{read_segment_list, spawn_export, Clip};
+use crate::state::{engine_send, EngineStatus, Shared};
+use crate::tools::{hidden_command, DisplayInfo, ToolInfo};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub enum EngineCommand {
+    Start,
+    Stop,
+    ApplyConfig,
+    Save {
+        seconds: Option<u32>,
+        reply: Sender<Result<Clip, String>>,
+    },
+    Shutdown(Sender<()>),
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    encoder: String,
+    backend: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Progress {
+    frame: u64,
+    fps: f64,
+    bitrate_kbps: f64,
+    drop_frames: u64,
+    out_time_us: u64,
+    updated: Option<Instant>,
+    last_line: Option<String>,
+}
+
+struct Running {
+    child: Child,
+    audio: Option<crate::audio::AudioHandle>,
+    reader: Option<JoinHandle<()>>,
+    progress: Arc<Mutex<Progress>>,
+    candidate: Candidate,
+    run_dir: PathBuf,
+    list_csv: PathBuf,
+    started: Instant,
+}
+
+pub fn spawn(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
+    let _ = thread::Builder::new()
+        .name("glint-engine".into())
+        .spawn(move || supervisor(shared, rx));
+}
+
+fn fwd(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn encoder_name(codec: &str, kind: &str) -> String {
+    format!("{codec}_{kind}")
+}
+
+fn software_encoder(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("libx264"),
+        "hevc" => Some("libx265"),
+        _ => None,
+    }
+}
+
+fn friendly_encoder(enc: &str) -> &'static str {
+    if enc.ends_with("_nvenc") {
+        "NVIDIA NVENC"
+    } else if enc.ends_with("_amf") {
+        "AMD AMF"
+    } else if enc.ends_with("_qsv") {
+        "Intel Quick Sync"
+    } else if enc == "libx264" {
+        "CPU x264"
+    } else if enc == "libx265" {
+        "CPU x265"
+    } else {
+        "Hardware encoder"
+    }
+}
+
+fn capture_label(backend: &str) -> &'static str {
+    if backend == "ddagrab" {
+        "Desktop Duplication"
+    } else {
+        "GDI capture"
+    }
+}
+
+fn codec_label(codec: &str) -> &'static str {
+    match codec {
+        "hevc" => "HEVC",
+        "av1" => "AV1",
+        _ => "H.264",
+    }
+}
+
+fn build_candidates(cfg: &crate::config::Config, tools: &ToolInfo, displays: &[DisplayInfo]) -> Vec<Candidate> {
+    let mut encoders: Vec<String> = Vec::new();
+    let sw = software_encoder(&cfg.codec).filter(|name| tools.has_encoder(name)).map(str::to_string);
+
+    match cfg.encoder.as_str() {
+        "auto" => {
+            for kind in ["nvenc", "amf", "qsv"] {
+                let name = encoder_name(&cfg.codec, kind);
+                if tools.has_encoder(&name) {
+                    encoders.push(name);
+                }
+            }
+            if let Some(sw) = sw {
+                encoders.push(sw);
+            }
+        }
+        "cpu" => {
+            if let Some(sw) = sw {
+                encoders.push(sw);
+            }
+        }
+        other => {
+            let name = encoder_name(&cfg.codec, other);
+            if tools.has_encoder(&name) {
+                encoders.push(name);
+            }
+            if let Some(sw) = sw {
+                if !encoders.contains(&sw) {
+                    encoders.push(sw);
+                }
+            }
+        }
+    }
+
+    let ddagrab_possible = tools.has_ddagrab && !displays.is_empty();
+    let mut backends: Vec<String> = Vec::new();
+    match cfg.capture_backend.as_str() {
+        "gdigrab" => backends.push("gdigrab".into()),
+        "ddagrab" => {
+            if ddagrab_possible {
+                backends.push("ddagrab".into());
+            }
+            backends.push("gdigrab".into());
+        }
+        _ => {
+            if ddagrab_possible {
+                backends.push("ddagrab".into());
+            }
+            backends.push("gdigrab".into());
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for encoder in encoders {
+        for backend in &backends {
+            candidates.push(Candidate {
+                encoder: encoder.clone(),
+                backend: backend.clone(),
+            });
+        }
+    }
+    candidates
+}
+
+fn compute_scale(cfg: &crate::config::Config, display: Option<&DisplayInfo>) -> Option<(u32, u32)> {
+    let target: u32 = match cfg.resolution.as_str() {
+        "1440" => 1440,
+        "1080" => 1080,
+        "720" => 720,
+        _ => return None,
+    };
+    let display = display?;
+    if display.width == 0 || display.height == 0 || target >= display.height {
+        return None;
+    }
+    let raw_width = display.width as f64 * target as f64 / display.height as f64;
+    let width = ((raw_width / 2.0).round() as u32).max(2) * 2;
+    Some((width, target))
+}
+
+fn video_encoder_args(encoder: &str, bitrate: u32, fps: u32) -> Vec<String> {
+    let maxrate = ((bitrate as f32) * 1.35).ceil() as u32;
+    let bufsize = (bitrate * 2).max(8);
+    let b = format!("{bitrate}M");
+    let max = format!("{maxrate}M");
+    let buf = format!("{bufsize}M");
+    let mut v: Vec<String> = vec!["-c:v".into(), encoder.into()];
+
+    if encoder.ends_with("_nvenc") {
+        v.extend(
+            ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-b:v", &b, "-maxrate", &max, "-bufsize", &buf]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else if encoder.ends_with("_amf") {
+        v.extend(
+            ["-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak", "-b:v", &b, "-maxrate", &max, "-bufsize", &buf]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else if encoder.ends_with("_qsv") {
+        v.extend(
+            ["-b:v", &b, "-maxrate", &max, "-bufsize", &buf]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else if encoder == "libx264" {
+        v.extend(
+            ["-preset", "veryfast", "-b:v", &b, "-maxrate", &max, "-bufsize", &buf, "-sc_threshold", "0", "-profile:v", "high"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else if encoder == "libx265" {
+        v.extend(
+            ["-preset", "ultrafast", "-b:v", &b, "-maxrate", &max, "-bufsize", &buf, "-sc_threshold", "0"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else {
+        v.extend(["-b:v", &b, "-maxrate", &max, "-bufsize", &buf].iter().map(|s| s.to_string()));
+    }
+
+    if encoder.contains("hevc") {
+        v.extend(["-tag:v", "hvc1"].iter().map(|s| s.to_string()));
+    }
+
+    v.extend(
+        [
+            "-g",
+            &fps.to_string(),
+            "-keyint_min",
+            &fps.to_string(),
+            "-force_key_frames",
+            "expr:gte(t,n_forced*1)",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    v
+}
+
+fn build_args(
+    cfg: &crate::config::Config,
+    candidate: &Candidate,
+    displays: &[DisplayInfo],
+    run_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let list_csv = run_dir.join("segments.csv");
+    let pattern = run_dir.join("seg-%06d.mkv");
+    let audio = cfg.audio_enabled();
+    let display = displays.iter().find(|d| d.index == cfg.display_index);
+    let scale = compute_scale(cfg, display);
+    let ddagrab = candidate.backend == "ddagrab";
+    let zero_copy = ddagrab
+        && (candidate.encoder.ends_with("_nvenc") || candidate.encoder.ends_with("_amf"))
+        && scale.is_none();
+
+    let mut a: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:2".into(),
+        "-stats_period".into(),
+        "1".into(),
+        "-y".into(),
+    ];
+
+    if ddagrab {
+        if !cfg!(windows) {
+            return Err("Desktop Duplication is only available on Windows.".into());
+        }
+        a.push("-init_hw_device".into());
+        a.push("d3d11va=dx".into());
+        let output_idx = cfg.display_index;
+        a.extend(["-f", "lavfi", "-i"].iter().map(|s| s.to_string()));
+        a.push(format!(
+            "ddagrab=output_idx={output_idx}:framerate={}:draw_mouse={}",
+            cfg.fps,
+            if cfg.draw_cursor { 1 } else { 0 }
+        ));
+    } else {
+        a.extend(
+            [
+                "-f",
+                "gdigrab",
+                "-framerate",
+                &cfg.fps.to_string(),
+                "-draw_mouse",
+                if cfg.draw_cursor { "1" } else { "0" },
+                "-i",
+                "desktop",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
+
+    if audio {
+        a.extend(
+            ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    }
+
+    if ddagrab {
+        if zero_copy {
+            a.push("-map".into());
+            a.push("0:v:0".into());
+        } else {
+            let mut filters = String::from("[0:v:0]hwdownload,format=bgra");
+            if let Some((w, h)) = scale {
+                filters.push_str(&format!(",scale={w}:{h}:flags=bilinear"));
+            }
+            filters.push_str(",format=yuv420p[vout]");
+            a.push("-filter_complex".into());
+            a.push(filters);
+            a.push("-map".into());
+            a.push("[vout]".into());
+        }
+    } else {
+        if let Some((w, h)) = scale {
+            a.push("-vf".into());
+            a.push(format!("scale={w}:{h}:flags=bilinear"));
+        }
+        a.push("-map".into());
+        a.push("0:v:0".into());
+    }
+
+    if audio {
+        a.push("-map".into());
+        a.push("1:a:0".into());
+    }
+
+    if !zero_copy {
+        a.push("-pix_fmt".into());
+        a.push("yuv420p".into());
+    }
+
+    a.extend(video_encoder_args(&candidate.encoder, cfg.bitrate_mbps, cfg.fps));
+
+    if audio {
+        a.extend(
+            ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else {
+        a.push("-an".into());
+    }
+
+    a.extend(
+        [
+            "-f",
+            "segment",
+            "-segment_time",
+            "1",
+            "-segment_format",
+            "matroska",
+            "-reset_timestamps",
+            "1",
+            "-segment_list",
+            &fwd(&list_csv),
+            "-segment_list_type",
+            "csv",
+            "-segment_wrap",
+            &cfg.ring_count().to_string(),
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    a.push(fwd(&pattern));
+    Ok(a)
+}
+
+fn spawn_reader(
+    stderr: std::process::ChildStderr,
+    progress: Arc<Mutex<Progress>>,
+    shared: Arc<Shared>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut is_progress = false;
+            if let Some((key, value)) = trimmed.split_once('=') {
+                let value = value.trim();
+                match key {
+                    "frame" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                            p.frame = v;
+                        }
+                        is_progress = true;
+                    }
+                    "fps" => {
+                        if let Ok(v) = value.parse::<f64>() {
+                            progress.lock().unwrap_or_else(|e| e.into_inner()).fps = v;
+                        }
+                        is_progress = true;
+                    }
+                    "bitrate" => {
+                        if let Some(raw) = value.strip_suffix("kbits/s") {
+                            if let Ok(v) = raw.trim().parse::<f64>() {
+                                progress.lock().unwrap_or_else(|e| e.into_inner()).bitrate_kbps = v;
+                            }
+                        }
+                        is_progress = true;
+                    }
+                    "drop_frames" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            progress.lock().unwrap_or_else(|e| e.into_inner()).drop_frames = v;
+                        }
+                        is_progress = true;
+                    }
+                    "out_time_us" | "out_time_ms" => {
+                        if let Ok(v) = value.parse::<i64>() {
+                            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                            p.out_time_us = v.max(0) as u64;
+                        }
+                        is_progress = true;
+                    }
+                    "progress" => {
+                        progress.lock().unwrap_or_else(|e| e.into_inner()).updated = Some(Instant::now());
+                        is_progress = true;
+                    }
+                    // Remaining `-progress pipe:2` keys. They repeat every second and are not log events.
+                    "total_size" | "out_time" | "dup_frames" | "speed" | "packet" => {
+                        is_progress = true;
+                    }
+                    key if key.ends_with("_q") => {
+                        is_progress = true;
+                    }
+                    _ => {}
+                }
+            }
+            if is_progress {
+                continue;
+            }
+            if trimmed.starts_with("Codec AVOption") || trimmed.contains("Last message repeated") {
+                continue;
+            }
+            {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.last_line = Some(trimmed.chars().take(240).collect());
+            }
+            shared.log(format!("ffmpeg: {trimmed}"));
+        }
+    })
+}
+
+fn clear_runtime_status(st: &mut EngineStatus, cfg: &crate::config::Config) {
+    st.target_fps = cfg.fps;
+    st.encoder.clear();
+    st.capture.clear();
+    st.fps = 0.0;
+    st.bitrate_mbps = 0.0;
+    st.buffer_fill_percent = 0.0;
+    st.buffer_available_seconds = 0.0;
+    st.uptime_seconds = 0;
+    st.dropped_frames = 0;
+    st.audio = "Off".into();
+    st.session_id = 0;
+    st.engine_pid = None;
+}
+
+fn stop_running(mut run: Running, shared: &Arc<Shared>) {
+    let _ = run.child.kill();
+    if let Some(mut audio) = run.audio.take() {
+        audio.stop_and_join();
+    }
+    let _ = run.child.wait();
+    if let Some(reader) = run.reader.take() {
+        let _ = reader.join();
+    }
+    if shared.saving.load(Ordering::SeqCst) == 0 {
+        let _ = fs::remove_dir_all(&run.run_dir);
+    }
+}
+
+fn cleanup_old_runs(shared: &Arc<Shared>, keep: &Path) {
+    if shared.saving.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&shared.paths.buffer_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == keep {
+                continue;
+            }
+            if entry.file_name().to_string_lossy().starts_with("run-") {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
+    let mut desired = false;
+    let mut running: Option<Running> = None;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut cand_idx: usize = 0;
+    let mut failures: u32 = 0;
+    let mut restarts: u32 = 0;
+    let mut ever_live = false;
+    let mut retry_at = Instant::now();
+    let mut session: u64 = 0;
+    let mut last_scan = Instant::now() - Duration::from_secs(1);
+    let mut available: f32 = 0.0;
+
+    loop {
+        let wait = if running.is_some() {
+            Duration::from_millis(120)
+        } else if desired {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(800)
+        };
+
+        match rx.recv_timeout(wait) {
+            Ok(EngineCommand::Start) => {
+                if !desired || running.is_none() {
+                    desired = true;
+                    if running.is_none() {
+                        let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        failures = 0;
+                        restarts = 0;
+                        cand_idx = 0;
+                        available = 0.0;
+                        retry_at = Instant::now();
+                        {
+                            let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                            st.last_error = None;
+                            st.restarts = 0;
+                            clear_runtime_status(&mut st, &cfg);
+                        }
+                        shared.set_phase("starting", "Opening the capture engine…");
+                        shared.log("Buffer start requested.");
+                    }
+                }
+            }
+            Ok(EngineCommand::Stop) => {
+                desired = false;
+                if let Some(run) = running.take() {
+                    stop_running(run, &shared);
+                }
+                available = 0.0;
+                failures = 0;
+                {
+                    let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                    clear_runtime_status(&mut st, &cfg);
+                    st.restarts = 0;
+                }
+                shared.set_phase("off", "Buffer is stopped.");
+                shared.log("Buffer stopped.");
+            }
+            Ok(EngineCommand::ApplyConfig) => {
+                if desired {
+                    if let Some(run) = running.take() {
+                        stop_running(run, &shared);
+                    }
+                    failures = 0;
+                    cand_idx = 0;
+                    restarts = 0;
+                    available = 0.0;
+                    retry_at = Instant::now();
+                    shared.set_phase("starting", "Applying the new capture settings…");
+                    shared.log("Capture settings changed. Restarting the buffer.");
+                }
+            }
+            Ok(EngineCommand::Save { seconds, reply }) => {
+                let live = shared
+                    .status
+                    .read()
+                    .map(|st| st.phase == "live")
+                    .unwrap_or(false);
+                if let (Some(run), true) = (running.as_ref(), live) {
+                    let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let secs = seconds
+                        .unwrap_or(cfg.clip_seconds)
+                        .clamp(5, 300)
+                        .min(cfg.buffer_seconds.max(cfg.clip_seconds));
+                    spawn_export(
+                        shared.clone(),
+                        run.run_dir.clone(),
+                        run.list_csv.clone(),
+                        secs,
+                        cfg.ring_count(),
+                        cfg.fps,
+                        reply,
+                    );
+                } else {
+                    let message = if running.is_some() {
+                        "The buffer is still getting ready. Try again in a moment."
+                    } else {
+                        "The buffer is stopped. Start it before saving a clip."
+                    };
+                    shared.emit("clip-failed", serde_json::json!({ "error": message }));
+                    let _ = reply.send(Err(message.to_string()));
+                }
+            }
+            Ok(EngineCommand::Shutdown(ack)) => {
+                if let Some(run) = running.take() {
+                    stop_running(run, &shared);
+                }
+                shared.set_phase("off", "Buffer is stopped.");
+                let _ = ack.send(());
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(run) = running.take() {
+                    stop_running(run, &shared);
+                }
+                return;
+            }
+        }
+
+        // Start a new attempt when one is due.
+        if desired && running.is_none() && Instant::now() >= retry_at {
+            let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let displays = crate::tools::list_displays();
+            candidates = build_candidates(&cfg, &shared.tools, &displays);
+
+            if candidates.is_empty() {
+                let msg = if !shared.tools.found {
+                    "The FFmpeg engine is missing. Reinstall Glint or add FFmpeg to PATH.".to_string()
+                } else if cfg.encoder == "cpu" && software_encoder(&cfg.codec).is_none() {
+                    "AV1 needs a supported GPU encoder. Choose H.264 or HEVC for CPU encoding."
+                        .to_string()
+                } else {
+                    "No usable encoder is available for the selected codec. Choose Auto or another codec in Settings."
+                        .to_string()
+                };
+                shared.log(msg.clone());
+                if cfg.auto_recover {
+                    failures = failures.saturating_add(1);
+                    retry_at = Instant::now() + Duration::from_secs(5);
+                    let detail = "No encoder was available. Retrying in 5 seconds…";
+                    {
+                        let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                        st.last_error = Some(msg);
+                    }
+                    shared.set_phase("recovering", detail);
+                    continue;
+                } else {
+                    desired = false;
+                    {
+                        let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                        st.last_error = Some(msg);
+                    }
+                    shared.set_phase("error", "The capture engine could not start. Check Advanced diagnostics.");
+                    continue;
+                }
+            }
+
+            let candidate = candidates[cand_idx % candidates.len()].clone();
+            let encoder_friendly = friendly_encoder(&candidate.encoder);
+            let encoder_label = format!("{} · {}", encoder_friendly, codec_label(&cfg.codec));
+            let capture = capture_label(&candidate.backend);
+            let audio_enabled = cfg.audio_enabled();
+            let recovering = ever_live || failures > 0;
+
+            session += 1;
+            let run_dir = shared.paths.buffer_dir.join(format!("run-{session}"));
+            if let Err(e) = fs::create_dir_all(&run_dir) {
+                let msg = format!("Could not create the replay buffer folder ({e}).");
+                shared.log(msg.clone());
+                if cfg.auto_recover {
+                    failures = failures.saturating_add(1);
+                    retry_at = Instant::now() + Duration::from_secs(3);
+                    shared.status.write().unwrap_or_else(|e| e.into_inner()).last_error = Some(msg);
+                    shared.set_phase("recovering", "The replay buffer folder is not writable. Retrying…");
+                } else {
+                    desired = false;
+                    shared.status.write().unwrap_or_else(|e| e.into_inner()).last_error = Some(msg);
+                    shared.set_phase("error", "The replay buffer folder is not writable.");
+                }
+                continue;
+            }
+            cleanup_old_runs(&shared, &run_dir);
+            let list_csv = run_dir.join("segments.csv");
+
+            let args = match build_args(&cfg, &candidate, &displays, &run_dir) {
+                Ok(a) => a,
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    cand_idx += 1;
+                    retry_at = Instant::now() + Duration::from_millis(400);
+                    shared.log(format!("Capture option skipped: {e}"));
+                    continue;
+                }
+            };
+
+            let mut command = hidden_command(&shared.tools.ffmpeg_path);
+            command
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .stdin(if audio_enabled { Stdio::piped() } else { Stdio::null() });
+
+            let spawn_result = command.spawn();
+            let mut child = match spawn_result {
+                Ok(child) => child,
+                Err(e) => {
+                    let msg = format!("The capture engine could not start: {e}");
+                    shared.log(msg.clone());
+                    if cfg.auto_recover {
+                        failures = failures.saturating_add(1);
+                        cand_idx += 1;
+                        retry_at = Instant::now() + Duration::from_millis(500);
+                        shared.status.write().unwrap_or_else(|e| e.into_inner()).last_error = Some(msg);
+                        shared.set_phase("recovering", "The capture engine did not start. Trying the next safe option…");
+                    } else {
+                        desired = false;
+                        shared.status.write().unwrap_or_else(|e| e.into_inner()).last_error = Some(msg);
+                        shared.set_phase("error", "The capture engine did not start. Check Advanced diagnostics.");
+                    }
+                    continue;
+                }
+            };
+
+            let pid = child.id();
+            let progress = Arc::new(Mutex::new(Progress::default()));
+            let reader = child
+                .stderr
+                .take()
+                .map(|stderr| spawn_reader(stderr, progress.clone(), shared.clone()));
+
+            let audio = if audio_enabled {
+                child.stdin.take().map(|stdin| {
+                    let options = AudioOptions {
+                        loopback_device: if cfg.system_audio {
+                            Some(cfg.system_audio_device.clone())
+                        } else {
+                            None
+                        },
+                        loopback_gain: cfg.system_audio_gain,
+                        mic_device: if cfg.mic_enabled {
+                            Some(cfg.mic_device.clone())
+                        } else {
+                            None
+                        },
+                        mic_gain: cfg.mic_gain,
+                    };
+                    let shared_log = shared.clone();
+                    start_audio(stdin, options, move |line| shared_log.log(line))
+                })
+            } else {
+                None
+            };
+
+            {
+                let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                st.encoder = encoder_label.clone();
+                st.capture = capture.to_string();
+                st.target_fps = cfg.fps;
+                st.fps = 0.0;
+                st.bitrate_mbps = 0.0;
+                st.dropped_frames = 0;
+                st.buffer_fill_percent = 0.0;
+                st.buffer_available_seconds = 0.0;
+                st.uptime_seconds = 0;
+                st.audio = if audio_enabled {
+                    match (&cfg.system_audio, &cfg.mic_enabled) {
+                        (true, true) => "Desktop audio + microphone".to_string(),
+                        (true, false) => "Desktop audio".to_string(),
+                        (false, true) => "Microphone".to_string(),
+                        _ => "Off".to_string(),
+                    }
+                } else {
+                    "Off".to_string()
+                };
+                st.session_id = session;
+                st.restarts = restarts;
+                st.engine_pid = Some(pid);
+            }
+
+            let detail = if recovering {
+                format!("Reconnecting with {encoder_friendly} and {capture}…")
+            } else {
+                format!("Opening {encoder_friendly} with {capture}…")
+            };
+            shared.set_phase(if recovering { "recovering" } else { "starting" }, &detail);
+            shared.log(format!(
+                "Starting buffer: {} / {} / {} fps / {} Mbps / {}s replay{}",
+                encoder_label,
+                capture,
+                cfg.fps,
+                cfg.bitrate_mbps,
+                cfg.buffer_seconds,
+                if audio_enabled { " / audio on" } else { " / no audio" }
+            ));
+
+            available = 0.0;
+            last_scan = Instant::now() - Duration::from_secs(1);
+            running = Some(Running {
+                child,
+                audio,
+                reader,
+                progress,
+                candidate,
+                run_dir,
+                list_csv,
+                started: Instant::now(),
+            });
+        }
+
+        // Watch the running engine.
+        let mut failure: Option<String> = None;
+        if let Some(run) = running.as_mut() {
+            match run.child.try_wait() {
+                Ok(Some(status)) => {
+                    failure = Some(format!("The capture engine exited unexpectedly ({status})."));
+                }
+                Err(e) => {
+                    failure = Some(format!("Could not read the capture engine state ({e})."));
+                }
+                Ok(None) => {}
+            }
+
+            if failure.is_none() {
+                let p = run.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let elapsed = run.started.elapsed();
+                let stale = p
+                    .updated
+                    .map(|t| t.elapsed() > Duration::from_secs(9))
+                    .unwrap_or(false)
+                    || (p.frame == 0 && elapsed > Duration::from_secs(8));
+
+                if stale {
+                    failure = Some(if p.frame == 0 {
+                        "No video frames arrived. The display capture path did not start.".to_string()
+                    } else {
+                        "Capture stalled: the encoder stopped producing frames.".to_string()
+                    });
+                } else if p.frame > 0 {
+                    let was_live = shared
+                        .status
+                        .read()
+                        .map(|st| st.phase == "live")
+                        .unwrap_or(false);
+
+                    if !was_live {
+                        ever_live = true;
+                        failures = 0;
+                        shared.log(format!(
+                            "Buffer is live with {} and {}. First frames are in the ring.",
+                            friendly_encoder(&run.candidate.encoder),
+                            capture_label(&run.candidate.backend)
+                        ));
+                    }
+
+                    if last_scan.elapsed() >= Duration::from_millis(400) {
+                        last_scan = Instant::now();
+                        let segs = read_segment_list(&run.list_csv);
+                        if let Some(last) = segs.last() {
+                            available = last.end.max(0.0) as f32;
+                        } else if p.out_time_us > 0 {
+                            available = (p.out_time_us / 1_000_000) as f32;
+                        }
+                    }
+
+                    let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let audio_detail = run
+                        .audio
+                        .as_ref()
+                        .and_then(|a| a.health.lock().ok().map(|h| h.detail.clone()));
+
+                    let detail = format!(
+                        "Capturing {} with {} at {} fps.",
+                        if run.candidate.backend == "ddagrab" {
+                            "your display"
+                        } else {
+                            "the desktop"
+                        },
+                        friendly_encoder(&run.candidate.encoder),
+                        cfg.fps
+                    );
+
+                    {
+                        let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                        st.encoder = format!(
+                            "{} · {}",
+                            friendly_encoder(&run.candidate.encoder),
+                            codec_label(&cfg.codec)
+                        );
+                        st.capture = capture_label(&run.candidate.backend).to_string();
+                        st.fps = if p.fps > 0.0 { p.fps as f32 } else { cfg.fps as f32 };
+                        st.bitrate_mbps = p.bitrate_kbps / 1000.0;
+                        st.dropped_frames = p.drop_frames;
+                        st.uptime_seconds = elapsed.as_secs();
+                        st.buffer_available_seconds = available;
+                        st.buffer_fill_percent = (available / cfg.buffer_seconds.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+                        st.engine_pid = Some(run.child.id());
+                        if let Some(detail) = audio_detail {
+                            st.audio = detail;
+                        }
+                        if !was_live {
+                            st.phase = "live".into();
+                            st.detail = detail.clone();
+                            st.last_error = if failures > 0 { st.last_error.clone() } else { None };
+                        } else {
+                            st.detail = detail;
+                        }
+                    }
+                    if !was_live {
+                        shared.tray_tooltip(&format!(
+                            "Glint — buffer live · {}s clip at {}",
+                            cfg.clip_seconds, cfg.fps
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = failure {
+            let run = running.take().expect("running engine exists");
+            let last_line = run
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_line
+                .clone();
+            let run_dir = run.run_dir.clone();
+            shared.log(format!("Engine failure: {error}"));
+            stop_running(run, &shared);
+
+            let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let message = match last_line {
+                Some(line) if !line.is_empty() => format!("{error} Last engine message: {line}"),
+                _ => error,
+            };
+            {
+                let mut st = shared.status.write().unwrap_or_else(|e| e.into_inner());
+                st.engine_pid = None;
+                st.fps = 0.0;
+                st.bitrate_mbps = 0.0;
+                st.buffer_fill_percent = 0.0;
+                st.buffer_available_seconds = 0.0;
+                st.last_error = Some(message.clone());
+            }
+            available = 0.0;
+
+            if desired && cfg.auto_recover {
+                failures = failures.saturating_add(1);
+                if ever_live {
+                    restarts = restarts.saturating_add(1);
+                }
+                cand_idx += 1;
+                let option_count = candidates.len().max(1);
+                let delay = if failures as usize <= option_count {
+                    Duration::from_millis(350)
+                } else {
+                    let extra = (failures as usize - option_count).min(3) as u32;
+                    Duration::from_millis((500u64 << extra).min(4000))
+                };
+                retry_at = Instant::now() + delay;
+                shared.status.write().unwrap_or_else(|e| e.into_inner()).restarts = restarts;
+                let detail = if ever_live {
+                    "Capture stopped. Reconnecting with the next safe option…"
+                } else {
+                    "The first capture option did not start. Trying the next safe option…"
+                };
+                shared.set_phase("recovering", detail);
+            } else if desired {
+                desired = false;
+                shared.set_phase(
+                    "error",
+                    "The capture engine stopped. Auto-recover is off, so start the buffer again when you are ready.",
+                );
+            } else {
+                shared.set_phase("off", "Buffer is stopped.");
+            }
+
+            // A just-failed run directory is only useful to an export that is still reading it.
+            if shared.saving.load(Ordering::SeqCst) == 0 {
+                let _ = fs::remove_dir_all(run_dir);
+            }
+        }
+    }
+}
+
+/// Sends Shutdown and waits briefly for the supervisor to kill FFmpeg.
+pub fn shutdown_and_wait(shared: &Arc<Shared>, timeout: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if engine_send(shared, EngineCommand::Shutdown(tx)).is_ok() {
+        let _ = rx.recv_timeout(timeout);
+    }
+}

@@ -1,0 +1,59 @@
+[package]
+name = "glint"
+version = "1.0.0"
+description = "Instant replay clips, without the weight."
+authors = ["Glint contributors"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/xAaronEXE/glint"
+default-run = "glint"
+
+[lib]
+name = "glint_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["clock"] }
+ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
+hex = "0.4"
+winreg = "0.52"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Variant",
+  "Win32_System_Registry",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_FileSystem",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[profile.release]
+# Keep unwinding: a panic in one worker thread should not take down the app.
+# Symbols stay in the image instead of stripping it to a minimal binary.
+codegen-units = 1
+lto = true
+opt-level = "s"

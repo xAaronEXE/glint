@@ -1,0 +1,21 @@
+{
+  "name": "glint",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Instant replay clips, without the weight.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xAaronEXE/glint.git"
+  },
+  "scripts": {
+    "ui": "node scripts/dev-ui.mjs",
+    "icons": "tauri icon ui/assets/logo.svg -o src-tauri/icons",
+    "engine": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1",
+    "build": "tauri build",
+    "dev": "tauri dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

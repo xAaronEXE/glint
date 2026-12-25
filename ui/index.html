@@ -1,0 +1,992 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Glint — Instant replay clips, without the weight</title>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-studio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/><path d="M18.4 4.2l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3"/><path d="M3.5 9h17M8 4v5M16 4v5M8 14h3M8 17h5"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+    <symbol id="i-updates" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V9h-4.5"/></symbol>
+    <symbol id="i-min" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11M8 11l4 4 4-4M5 19.5h14"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.2l10.5 6.8L8 18.8V5.2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l.8 12h9.4l.8-12M10 11v4.5M14 11v4.5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3zM13.5 6.5l3 3"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h3l2 2.2h7a2.5 2.5 0 0 1 2.5 2.5v6.8A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5v-9z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2.5"/><path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6.5 9.5l5.5 5.5 5.5-5.5"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 5h6v6M19 5l-8 8M10 6H6.5A1.5 1.5 0 0 0 5 7.5v10A1.5 1.5 0 0 0 6.5 19h10a1.5 1.5 0 0 0 1.5-1.5V14"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15h-17L12 4.5zM12 10v4M12 17.2v.3"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.8v.3"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7 2.8v5.2c0 4.3-2.8 7.5-7 9-4.2-1.5-7-4.7-7-9V6.3l7-2.8z"/><path d="M8.8 12l2.2 2.2 4.2-4.4"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="11.5" rx="2.5"/><path d="M9 20h6M12 16.5V20"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 3.5L5.5 13.5H11L10 20.5l8-10.5h-5.5l.5-6.5z"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M3.5 13.5h17M7 16.5h.01M10.5 16.5h.01"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-scissors" viewBox="0 0 24 24"><circle cx="6.5" cy="7" r="2.5"/><circle cx="6.5" cy="17" r="2.5"/><path d="M8.6 8.5L20 17M8.6 15.5L20 7"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  </svg>
+
+  <div id="boot-screen" aria-hidden="true">
+    <img src="assets/logo.svg" alt="" width="64" height="64">
+    <p>Waking the buffer…</p>
+  </div>
+
+  <div id="app" data-appearance="glass" data-accent="mint">
+    <div class="ambient" aria-hidden="true">
+      <span class="orb orb-mint"></span>
+      <span class="orb orb-ice"></span>
+      <span class="orb orb-ember"></span>
+      <span class="sheen"></span>
+    </div>
+
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-brand" data-tauri-drag-region>
+        <img src="assets/logo.svg" alt="" width="28" height="28" draggable="false">
+        <span class="brand-word" data-tauri-drag-region>glint</span>
+        <span class="brand-tag" data-tauri-drag-region>Instant replay</span>
+      </div>
+      <div class="titlebar-drag" data-tauri-drag-region></div>
+      <div class="titlebar-actions">
+        <span class="titlebar-status" id="title-status"><span class="dot"></span><span id="title-status-text">Starting…</span></span>
+        <button class="win-button" id="win-min" type="button" aria-label="Minimize to taskbar" title="Minimize">
+          <svg class="icon" aria-hidden="true"><use href="#i-min"/></svg>
+        </button>
+        <button class="win-button win-button-close" id="win-close" type="button" aria-label="Hide Glint to the tray" title="Close to tray — quitting is in the tray menu">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <nav class="nav" aria-label="Main">
+          <button class="nav-item is-active" type="button" data-route="studio" aria-current="page" title="Studio">
+            <svg class="icon" aria-hidden="true"><use href="#i-studio"/></svg>
+            <span class="nav-label">Studio</span>
+          </button>
+          <button class="nav-item" type="button" data-route="library" title="Library">
+            <svg class="icon" aria-hidden="true"><use href="#i-library"/></svg>
+            <span class="nav-label">Library</span>
+            <span class="nav-count" id="nav-count" hidden>0</span>
+          </button>
+          <button class="nav-item" type="button" data-route="settings" title="Settings">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
+            <span class="nav-label">Settings</span>
+          </button>
+          <button class="nav-item" type="button" data-route="updates" title="Updates" id="nav-updates">
+            <svg class="icon" aria-hidden="true"><use href="#i-updates"/></svg>
+            <span class="nav-label">Updates</span>
+            <span class="nav-dot" id="nav-update-dot" data-state="idle" aria-hidden="true"></span>
+          </button>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+
+        <button class="engine-card" id="engine-card" type="button" data-route="studio" aria-label="Open Studio">
+          <span class="engine-head">
+            <span class="engine-dot" id="engine-card-dot"></span>
+            <span class="engine-state" id="engine-card-state">Starting</span>
+          </span>
+          <span class="engine-detail" id="engine-card-detail">Opening the capture engine…</span>
+          <span class="engine-grid">
+            <span><small>Upload</small><strong>0 KB/s</strong></span>
+            <span><small>Replayed</small><strong id="engine-card-replay">0:00</strong></span>
+          </span>
+        </button>
+        <p class="sidebar-version" id="sidebar-version">v1.0.0 · MIT</p>
+      </aside>
+
+      <main class="content" id="content" tabindex="-1">
+        <!-- STUDIO -->
+        <section class="page" id="page-studio" data-page="studio" aria-labelledby="studio-title">
+          <header class="page-head">
+            <div>
+              <h1 id="studio-title">Buffer is starting.</h1>
+              <p id="studio-sub">Glint is opening your display and audio. This usually takes a few seconds.</p>
+            </div>
+            <button class="btn btn-secondary" id="buffer-toggle" type="button">
+              <svg class="icon" aria-hidden="true"><use id="buffer-toggle-icon" href="#i-stop"/></svg>
+              <span id="buffer-toggle-label">Stop buffer</span>
+            </button>
+          </header>
+
+          <div class="studio-grid">
+            <section class="replay-panel glass" aria-label="Replay buffer">
+              <div class="replay-top">
+                <span class="status-pill" id="replay-status" data-phase="starting">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span id="replay-status-text">Starting</span>
+                </span>
+                <span class="capture-meta" id="capture-meta">
+                  <svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg>
+                  <span id="capture-meta-text">Detecting the fastest encoder…</span>
+                </span>
+              </div>
+
+              <div class="replay-body">
+                <div class="lens" id="lens" role="img" aria-label="Replay buffer fill: 0 percent">
+                  <svg class="lens-ring" viewBox="0 0 240 240" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="lensGrad" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0" stop-color="var(--accent)"/>
+                        <stop offset="1" stop-color="#8FD4FF"/>
+                      </linearGradient>
+                    </defs>
+                    <circle class="lens-track" cx="120" cy="120" r="104"/>
+                    <circle class="lens-fill" id="lens-fill" cx="120" cy="120" r="104" pathLength="100"/>
+                  </svg>
+                  <div class="lens-readout">
+                    <span class="lens-time" id="lens-time">0:00</span>
+                    <span class="lens-label" id="lens-label">of 2:00 buffered</span>
+                  </div>
+                  <svg class="lens-spark" viewBox="0 0 40 40" aria-hidden="true">
+                    <path d="M20 2c1.7 10.4 7.6 16.3 18 18-10.4 1.7-16.3 7.6-18 18-1.7-10.4-7.6-16.3-18-18C12.4 18.3 18.3 12.4 20 2z" fill="url(#lensGrad)"/>
+                  </svg>
+                </div>
+
+                <div class="replay-copy">
+                  <p class="replay-lead" id="replay-lead">The last <strong id="replay-clip-seconds">30 seconds</strong> are ready to keep.</p>
+                  <p class="replay-detail" id="capture-detail">Nothing leaves this PC. Glint records into a short local ring and saves a clip when you press your hotkey.</p>
+                  <ul class="replay-facts" aria-label="Capture summary">
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><span id="fact-display">Display 1</span></li>
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span id="fact-fps">60 fps</span></li>
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-speaker"/></svg><span id="fact-audio">Desktop audio</span></li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="save-row">
+                <button class="save-button" id="save-clip" type="button">
+                  <span class="save-icon" aria-hidden="true">
+                    <svg class="icon"><use href="#i-save"/></svg>
+                  </span>
+                  <span class="save-copy">
+                    <strong id="save-main-label">Save last 30 seconds</strong>
+                    <small id="save-sub-label">Saves an MP4 to your clips folder</small>
+                  </span>
+                  <kbd id="save-hotkey">F8</kbd>
+                </button>
+              </div>
+
+              <div class="panel-error" id="capture-error" role="alert" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+                <div class="panel-error-copy">
+                  <strong id="capture-error-title">The capture engine needs attention.</strong>
+                  <p id="capture-error-text"></p>
+                </div>
+                <button class="link-btn" id="capture-error-action" type="button">Open diagnostics</button>
+              </div>
+            </section>
+
+            <aside class="studio-side">
+              <section class="health-panel glass" aria-labelledby="health-title">
+                <div class="panel-head">
+                  <h2 id="health-title">Session health</h2>
+                  <span class="health-tag" id="health-tag">Starting</span>
+                </div>
+                <dl class="metrics">
+                  <div><dt>Frame rate</dt><dd><span id="metric-fps">—</span><small>fps</small></dd></div>
+                  <div><dt>Bitrate</dt><dd><span id="metric-bitrate">—</span><small>Mbps</small></dd></div>
+                  <div><dt>Dropped</dt><dd><span id="metric-dropped">0</span><small>frames</small></dd></div>
+                  <div><dt>Memory</dt><dd><span id="metric-memory">—</span><small>MB</small></dd></div>
+                </dl>
+                <div class="health-foot">
+                  <span>Recoveries</span>
+                  <strong id="metric-restarts">0</strong>
+                </div>
+                <p class="health-capture" id="metric-capture">Waiting for the first frames…</p>
+              </section>
+
+              <section class="setup-panel glass" aria-labelledby="setup-title">
+                <div class="panel-head">
+                  <h2 id="setup-title">Clip length</h2>
+                  <output class="setup-output" id="quick-clip-value" for="quick-clip-range">30 s</output>
+                </div>
+                <label class="sr-only" for="quick-clip-range">Clip length in seconds</label>
+                <input class="range" id="quick-clip-range" type="range" min="5" max="120" step="5" value="30">
+                <p class="setup-note" id="quick-clip-note">Up to 2:00 — your replay length in Settings.</p>
+                <button class="link-btn" id="quick-to-settings" type="button">
+                  All capture settings
+                  <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+                </button>
+              </section>
+
+              <section class="ready-panel" id="ready-panel" aria-live="polite">
+                <span class="ready-icon" id="ready-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
+                <div class="ready-copy">
+                  <h3 id="ready-title">Make Glint always ready</h3>
+                  <p id="ready-text">Start it with Windows and keep it waiting in the tray, so the buffer is live before you launch a game.</p>
+                  <button class="btn btn-secondary btn-small" id="enable-always-ready" type="button">Start with Windows</button>
+                </div>
+              </section>
+            </aside>
+          </div>
+
+          <section class="recent-section" aria-labelledby="recent-title">
+            <div class="section-head">
+              <h2 id="recent-title">Recent clips</h2>
+              <button class="link-btn" id="recent-open-library" type="button">
+                Open library
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+              </button>
+            </div>
+            <div class="recent-grid" id="recent-list"></div>
+          </section>
+        </section>
+
+        <!-- LIBRARY -->
+        <section class="page" id="page-library" data-page="library" aria-labelledby="library-title" hidden>
+          <header class="page-head">
+            <div>
+              <h1 id="library-title">Library</h1>
+              <p id="library-sub">Every clip stays on this PC. Pin the ones you want to keep forever.</p>
+            </div>
+            <div class="library-tools">
+              <label class="search-field" for="library-search">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="library-search" type="search" placeholder="Search clips" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="sr-only" for="library-sort">Sort clips</label>
+              <select class="select select-compact" id="library-sort">
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="largest">Largest first</option>
+                <option value="longest">Longest first</option>
+              </select>
+            </div>
+          </header>
+
+          <section class="library-meter" aria-label="Storage">
+            <div class="meter-top">
+              <span id="library-usage-text">0 clips · 0 B</span>
+              <span id="library-free-text"></span>
+            </div>
+            <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="library-meter" aria-label="Library storage use against the cap">
+              <span class="meter-fill" id="library-meter-fill"></span>
+            </div>
+            <p class="meter-note" id="library-cap-note">Oldest unpinned clips are removed when the cap is reached.</p>
+          </section>
+
+          <div class="clip-grid" id="clip-grid"></div>
+
+          <section class="empty-state" id="library-empty" aria-labelledby="empty-title" hidden>
+            <span class="empty-orb" aria-hidden="true"><img src="assets/logo.svg" alt="" width="56" height="56"></span>
+            <h2 id="empty-title">Your first clip lands here.</h2>
+            <p id="empty-text">Press your save hotkey after a good moment. Glint keeps the last few seconds and saves them as an MP4 in your clips folder.</p>
+            <div class="empty-actions">
+              <button class="btn btn-primary" id="empty-start-buffer" type="button">Start the buffer</button>
+              <button class="btn btn-secondary" id="empty-open-settings" type="button">Choose clip length</button>
+            </div>
+          </section>
+
+          <section class="empty-state empty-state-filter" id="library-no-results" aria-labelledby="no-results-title" hidden>
+            <h2 id="no-results-title">No clips match that search.</h2>
+            <p>Try a different name, date, or resolution.</p>
+            <div class="empty-actions">
+              <button class="btn btn-secondary" id="clear-search" type="button">Clear search</button>
+            </div>
+          </section>
+        </section>
+
+        <!-- SETTINGS -->
+        <section class="page" id="page-settings" data-page="settings" aria-labelledby="settings-title" hidden>
+          <header class="page-head">
+            <div>
+              <h1 id="settings-title">Settings</h1>
+              <p>Changes apply as you make them. Capture changes restart the buffer for about a second.</p>
+            </div>
+          </header>
+
+          <div class="settings-layout">
+            <nav class="settings-nav" aria-label="Settings sections">
+              <button class="settings-tab is-active" type="button" data-settings="capture" aria-current="true">Capture</button>
+              <button class="settings-tab" type="button" data-settings="audio">Audio</button>
+              <button class="settings-tab" type="button" data-settings="clipping">Clipping &amp; hotkeys</button>
+              <button class="settings-tab" type="button" data-settings="storage">Storage</button>
+              <button class="settings-tab" type="button" data-settings="startup">Startup &amp; recovery</button>
+              <button class="settings-tab" type="button" data-settings="appearance">Appearance</button>
+              <button class="settings-tab" type="button" data-settings="advanced">Advanced</button>
+            </nav>
+
+            <div class="settings-panels">
+              <!-- CAPTURE -->
+              <section class="settings-panel is-active" data-settings-panel="capture" aria-labelledby="set-capture-title">
+                <div class="settings-heading">
+                  <h2 id="set-capture-title">Capture</h2>
+                  <p>What Glint records and how it encodes it. Auto picks the fastest working path on your PC.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-display">Display</label>
+                      <p>The screen Glint keeps in the replay buffer. Desktop Duplication captures this display only.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select" id="set-display"></select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="label-text" id="fps-label">Frame rate</span>
+                      <p>60 fps matches most displays. Higher rates use more GPU and disk, and need a matching monitor.</p>
+                    </div>
+                    <div class="setting-control">
+                      <fieldset class="segmented" aria-labelledby="fps-label">
+                        <legend class="sr-only">Frame rate</legend>
+                        <label><input type="radio" name="fps" value="30"><span>30</span></label>
+                        <label><input type="radio" name="fps" value="60"><span>60</span></label>
+                        <label><input type="radio" name="fps" value="120"><span>120</span></label>
+                        <label><input type="radio" name="fps" value="144"><span>144</span></label>
+                      </fieldset>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-codec">Codec</label>
+                      <p>H.264 plays everywhere. HEVC makes smaller files. AV1 is newest and needs a recent GPU.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select" id="set-codec">
+                        <option value="h264">H.264 · plays everywhere</option>
+                        <option value="hevc">HEVC · smaller files</option>
+                        <option value="av1">AV1 · newest GPUs</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-encoder">Encoder</label>
+                      <p id="encoder-help">Auto uses NVIDIA NVENC, AMD AMF, or Intel Quick Sync when available, then falls back to CPU.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select" id="set-encoder">
+                        <option value="auto">Auto · recommended</option>
+                        <option value="nvenc">NVIDIA NVENC</option>
+                        <option value="amf">AMD AMF</option>
+                        <option value="qsv">Intel Quick Sync</option>
+                        <option value="cpu">CPU encoding</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-resolution">Output size</label>
+                      <p>Native keeps every pixel. Lower sizes scale down the image and cut disk use.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select" id="set-resolution">
+                        <option value="native">Native display size</option>
+                        <option value="1440">1440p</option>
+                        <option value="1080">1080p</option>
+                        <option value="720">720p</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-bitrate">Bitrate</label>
+                      <p>Higher is sharper and uses more disk. The replay buffer is overwritten, so it never grows past this size.</p>
+                    </div>
+                    <div class="setting-control range-control">
+                      <input class="range" id="set-bitrate" type="range" min="4" max="60" step="1" value="16">
+                      <output class="range-output" id="set-bitrate-value" for="set-bitrate">16 Mbps</output>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-cursor">Show the mouse cursor</label>
+                      <p>Keep the pointer visible in clips so clicks and aiming stay clear.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-cursor"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-backend">Capture method</label>
+                      <p>Automatic uses Desktop Duplication and falls back to GDI if a game or driver blocks it.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select" id="set-backend">
+                        <option value="auto">Automatic · recommended</option>
+                        <option value="ddagrab">Desktop Duplication</option>
+                        <option value="gdigrab">GDI · most compatible</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+                <p class="inline-note">
+                  <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+                  <span id="capture-estimate">At 16 Mbps, 60 fps, this buffer uses about 253 MB of disk. Clips stay sharp because the encoder runs on your GPU.</span>
+                </p>
+              </section>
+
+              <!-- AUDIO -->
+              <section class="settings-panel" data-settings-panel="audio" aria-labelledby="set-audio-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-audio-title">Audio</h2>
+                  <p>Glint reads Windows audio directly and mixes it into the clip. No virtual cable, no extra software.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-system-audio">Desktop audio</label>
+                      <p>Game sound, music, voice chat, and everything else playing through the selected output.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-system-audio"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-render-device">Playback device</label>
+                      <p>The output Glint listens to. Choose the default device unless you route game sound elsewhere.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select select-wide" id="set-render-device"></select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-system-gain">Desktop volume</label>
+                      <p>Raise or lower the desktop audio in your clips. 100% is the original loudness.</p>
+                    </div>
+                    <div class="setting-control range-control">
+                      <input class="range" id="set-system-gain" type="range" min="0" max="100" step="1" value="100">
+                      <output class="range-output" id="set-system-gain-value" for="set-system-gain">100%</output>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-mic-enabled">Microphone</label>
+                      <p>Mix your voice into the clip. Off by default, so Glint never listens unless you ask it to.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-mic-enabled"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-mic-device">Microphone device</label>
+                      <p>Pick the microphone or headset you use while playing.</p>
+                    </div>
+                    <div class="setting-control">
+                      <select class="select select-wide" id="set-mic-device"></select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-mic-gain">Microphone volume</label>
+                      <p>Balance your voice against game sound. Start near 100% and adjust to taste.</p>
+                    </div>
+                    <div class="setting-control range-control">
+                      <input class="range" id="set-mic-gain" type="range" min="0" max="100" step="1" value="100">
+                      <output class="range-output" id="set-mic-gain-value" for="set-mic-gain">100%</output>
+                    </div>
+                  </div>
+                </div>
+                <p class="inline-note">
+                  <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+                  <span id="audio-live-note">Current mix: desktop audio at 100%. Audio is encoded locally as AAC and never uploaded.</span>
+                </p>
+              </section>
+
+              <!-- CLIPPING -->
+              <section class="settings-panel" data-settings-panel="clipping" aria-labelledby="set-clipping-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-clipping-title">Clipping &amp; hotkeys</h2>
+                  <p>How much footage Glint keeps ready and how you grab it.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-clip-seconds">Clip length</label>
+                      <p>How many seconds a saved clip contains. Glint finishes the current second first, so the clip ends right after you press save.</p>
+                    </div>
+                    <div class="setting-control range-control">
+                      <input class="range" id="set-clip-seconds" type="range" min="5" max="300" step="5" value="30">
+                      <output class="range-output" id="set-clip-seconds-value" for="set-clip-seconds">30 s</output>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-buffer-seconds">Replay buffer</label>
+                      <p>The rolling window Glint keeps on disk. It must be at least as long as your clip.</p>
+                    </div>
+                    <div class="setting-control range-control">
+                      <input class="range" id="set-buffer-seconds" type="range" min="15" max="600" step="5" value="120">
+                      <output class="range-output" id="set-buffer-seconds-value" for="set-buffer-seconds">2:00</output>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="save-hotkey-button">Save clip shortcut</label>
+                      <p>Works anywhere in Windows, including full-screen games. Click, then press the keys you want.</p>
+                    </div>
+                    <div class="setting-control">
+                      <button class="hotkey-button" id="save-hotkey-button" type="button" aria-label="Change save clip shortcut">
+                        <kbd id="save-hotkey-text">F8</kbd>
+                        <span class="hotkey-edit">Change</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="toggle-hotkey-button">Start / stop buffer shortcut</label>
+                      <p>Optional. Leave it empty if you only want a save key.</p>
+                    </div>
+                    <div class="setting-control hotkey-pair">
+                      <button class="hotkey-button" id="toggle-hotkey-button" type="button" aria-label="Change start or stop buffer shortcut">
+                        <kbd id="toggle-hotkey-text">Not set</kbd>
+                        <span class="hotkey-edit">Change</span>
+                      </button>
+                      <button class="icon-button icon-button-small" id="toggle-hotkey-clear" type="button" aria-label="Clear start or stop shortcut" title="Clear shortcut" hidden>
+                        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-sound">Sound when a clip is saved</label>
+                      <p>A short, quiet chime confirms the clip is in your library, even in a full-screen game.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-sound"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-notify">Windows notification when a clip is saved</label>
+                      <p>Shows the clip name and length in the Windows notification area.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-notify"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-open-folder">Open the clips folder after saving</label>
+                      <p>Opens File Explorer with the new clip selected. Off by default to keep you in your game.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-open-folder"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                </div>
+                <p class="inline-note">
+                  <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+                  <span id="clipping-estimate">A 30-second clip at 16 Mbps is about 60 MB. Clips save in one to two seconds without stopping the buffer.</span>
+                </p>
+              </section>
+
+              <!-- STORAGE -->
+              <section class="settings-panel" data-settings-panel="storage" aria-labelledby="set-storage-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-storage-title">Storage</h2>
+                  <p>Clips are saved locally. Glint never uploads your footage anywhere.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row row-stacked">
+                    <div class="setting-copy">
+                      <span class="label-text">Clips folder</span>
+                      <p>New clips are saved here. Switching folders shows the clips in the new folder; old files stay where they are.</p>
+                    </div>
+                    <div class="folder-controls">
+                      <code class="path-field" id="set-save-folder">Videos\Glint</code>
+                      <button class="btn btn-secondary btn-small" id="pick-folder" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+                        Choose folder
+                      </button>
+                      <button class="btn btn-secondary btn-small" id="open-folder" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+                        Open
+                      </button>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-cap-enabled">Keep my library under a size limit</label>
+                      <p>When the limit is reached, Glint removes the oldest unpinned clips. Pinned clips are never removed.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-cap-enabled"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-cap-gb">Library limit</label>
+                      <p>How much disk space your saved clips may use.</p>
+                    </div>
+                    <div class="setting-control number-control">
+                      <input class="input-number" id="set-cap-gb" type="number" min="1" max="500" step="1" value="25" inputmode="numeric">
+                      <span class="unit">GB</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="storage-usage solid-panel">
+                  <div class="meter-top">
+                    <span id="storage-usage-text">0 clips · 0 B</span>
+                    <span id="storage-free-text"></span>
+                  </div>
+                  <div class="meter" role="progressbar" aria-label="Library limit use" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="storage-meter"><span class="meter-fill" id="storage-meter-fill"></span></div>
+                  <p class="meter-note" id="storage-note">The replay buffer is separate from your library. It reuses a small scratch folder and is cleared on exit.</p>
+                </div>
+              </section>
+
+              <!-- STARTUP -->
+              <section class="settings-panel" data-settings-panel="startup" aria-labelledby="set-startup-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-startup-title">Startup &amp; recovery</h2>
+                  <p>The buffer should be waiting before you are. These settings keep it that way.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-auto-start">Start Glint when Windows starts</label>
+                      <p>Adds Glint to your Windows startup apps. It starts hidden in the tray, ready to clip.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-auto-start"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-start-minimized">Start hidden in the tray</label>
+                      <p>Skip the Glint window at launch. Click the tray icon, or press your save hotkey, whenever you need it.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-start-minimized"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-start-buffer">Start the buffer when Glint launches</label>
+                      <p>Turn this off if you prefer to start and stop the buffer yourself from Studio or the tray.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-start-buffer"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-auto-recover">Recover the buffer automatically</label>
+                      <p>If the encoder or capture stops, Glint restarts it with the next safe option and keeps trying until the buffer is live again.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-auto-recover"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                </div>
+                <p class="inline-note">
+                  <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+                  <span>Closing the window hides Glint in the tray; it keeps buffering. To exit completely, right-click the tray icon and choose <strong>Quit Glint</strong>.</span>
+                </p>
+              </section>
+
+              <!-- APPEARANCE -->
+              <section class="settings-panel" data-settings-panel="appearance" aria-labelledby="set-appearance-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-appearance-title">Appearance</h2>
+                  <p>Midnight glass with a calm accent. The layout stays the same in every mode.</p>
+                </div>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="label-text" id="appearance-label">Window material</span>
+                      <p>Glass lets the ambient light show through the replay and health panels. Solid uses opaque surfaces for maximum contrast.</p>
+                    </div>
+                    <div class="setting-control">
+                      <fieldset class="segmented" aria-labelledby="appearance-label">
+                        <legend class="sr-only">Window material</legend>
+                        <label><input type="radio" name="appearance" value="glass"><span>Glass</span></label>
+                        <label><input type="radio" name="appearance" value="solid"><span>Solid</span></label>
+                      </fieldset>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="label-text" id="accent-label">Accent color</span>
+                      <p>Used for the save button, selected controls, and highlights. Live status stays mint and warnings stay coral.</p>
+                    </div>
+                    <div class="setting-control">
+                      <fieldset class="swatches" aria-labelledby="accent-label">
+                        <legend class="sr-only">Accent color</legend>
+                        <label title="Mint"><input type="radio" name="accent" value="mint"><span class="swatch swatch-mint"><span class="sr-only">Mint</span></span></label>
+                        <label title="Ice"><input type="radio" name="accent" value="ice"><span class="swatch swatch-ice"><span class="sr-only">Ice</span></span></label>
+                        <label title="Ember"><input type="radio" name="accent" value="ember"><span class="swatch swatch-ember"><span class="sr-only">Ember</span></span></label>
+                      </fieldset>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <label for="set-reduce-motion">Reduce motion</label>
+                      <p>Stops the ambient light sweep and shortens transitions. Windows' own reduced-motion setting is always respected.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-reduce-motion"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <!-- ADVANCED -->
+              <section class="settings-panel" data-settings-panel="advanced" aria-labelledby="set-advanced-title" hidden>
+                <div class="settings-heading">
+                  <h2 id="set-advanced-title">Advanced</h2>
+                  <p>Engine details and diagnostics. Share the diagnostics text if you open an issue on GitHub.</p>
+                </div>
+                <div class="setting-group info-group">
+                  <div class="info-row"><span>Capture engine</span><strong id="adv-engine">Checking…</strong></div>
+                  <div class="info-row"><span>Hardware encoders</span><strong id="adv-encoders">Checking…</strong></div>
+                  <div class="info-row"><span>Display capture</span><strong id="adv-capture">Checking…</strong></div>
+                  <div class="info-row"><span>Config and logs</span><code id="adv-data-dir">—</code></div>
+                </div>
+                <div class="advanced-actions">
+                  <button class="btn btn-secondary btn-small" id="adv-copy-diag" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
+                    Copy diagnostics
+                  </button>
+                  <button class="btn btn-secondary btn-small" id="adv-open-logs" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+                    Open log folder
+                  </button>
+                  <button class="btn btn-secondary btn-small" id="adv-restart-buffer" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-updates"/></svg>
+                    Restart buffer
+                  </button>
+                  <button class="btn btn-quiet-danger btn-small" id="adv-reset" type="button">Restore defaults</button>
+                </div>
+                <h3 class="log-title">Recent engine log</h3>
+                <pre class="log-view" id="diag-log" tabindex="0" aria-label="Recent engine log">Loading…</pre>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- UPDATES -->
+        <section class="page" id="page-updates" data-page="updates" aria-labelledby="updates-title" hidden>
+          <header class="page-head updates-head">
+            <div>
+              <h1 id="updates-title">Updates</h1>
+              <p>Glint updates straight from GitHub Releases. Nothing downloads without your click. The Updates dot is light green when up to date and yellow when an update is ready.</p>
+            </div>
+          </header>
+
+          <div class="updates-grid">
+            <section class="solid-panel" aria-labelledby="channel-title">
+              <h2 id="channel-title">Release channel</h2>
+              <p class="panel-lead">Pick how close to the edge you want to be. You can switch at any time.</p>
+              <fieldset class="channel-options" aria-label="Release channel">
+                <legend class="sr-only">Release channel</legend>
+                <label class="channel-option">
+                  <input type="radio" name="channel" value="stable">
+                  <span class="channel-card">
+                    <span class="channel-title"><strong>Stable</strong><span class="tag">Recommended</span></span>
+                    <span>Tested releases like v1.0.0. No surprises.</span>
+                  </span>
+                </label>
+                <label class="channel-option">
+                  <input type="radio" name="channel" value="beta">
+                  <span class="channel-card">
+                    <span class="channel-title"><strong>Beta</strong><span class="tag tag-quiet">Preview</span></span>
+                    <span>Early builds like v1.1.0-beta.1 with new features first.</span>
+                  </span>
+                </label>
+              </fieldset>
+              <div class="update-switch-row">
+                <div>
+                  <label for="set-update-auto">Check for updates automatically</label>
+                  <p>Checks GitHub when Glint starts and every 6 hours. Only reads release names; nothing is uploaded.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-update-auto"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+              </div>
+              <button class="btn btn-secondary" id="check-updates" type="button">
+                <span class="spinner" id="check-updates-spinner" hidden aria-hidden="true"></span>
+                <svg class="icon" id="check-updates-icon" aria-hidden="true"><use href="#i-updates"/></svg>
+                <span id="check-updates-label">Check now</span>
+              </button>
+            </section>
+
+            <section class="solid-panel update-status-panel" aria-labelledby="update-status-heading">
+              <div class="update-current-row">
+                <img src="assets/logo.svg" alt="" width="44" height="44">
+                <div>
+                  <span class="update-current-label">Installed version</span>
+                  <strong class="update-current-version" id="update-current">v1.0.0</strong>
+                </div>
+                <span class="update-badge" id="update-badge" data-state="idle">Not checked</span>
+              </div>
+              <div class="update-status-copy" aria-live="polite">
+                <h2 id="update-status-heading"><span id="update-status-title">Check for the latest release</span></h2>
+                <p id="update-status-sub">Glint compares your installed version with the newest release on your chosen channel.</p>
+              </div>
+
+              <div class="update-available" id="update-available" hidden>
+                <div class="update-available-head">
+                  <h3 id="update-title">Glint update</h3>
+                  <span id="update-meta"></span>
+                </div>
+                <div class="update-notes" id="update-notes" tabindex="0"></div>
+                <div class="update-actions">
+                  <button class="btn btn-primary" id="install-update" type="button">
+                    <span class="spinner" id="install-update-spinner" hidden aria-hidden="true"></span>
+                    <svg class="icon" id="install-update-icon" aria-hidden="true"><use href="#i-save"/></svg>
+                    <span id="install-update-label">Download &amp; install</span>
+                  </button>
+                  <button class="btn btn-secondary" id="update-github" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+                    View on GitHub
+                  </button>
+                </div>
+                <div class="update-progress" id="update-progress-wrap" hidden>
+                  <div class="meter" role="progressbar" aria-label="Update download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="update-meter"><span class="meter-fill" id="update-progress-fill"></span></div>
+                  <p id="update-progress-text" role="status">Preparing…</p>
+                </div>
+              </div>
+
+              <div class="update-quiet" id="update-quiet" hidden>
+                <button class="btn btn-secondary" id="update-releases" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+                  View releases on GitHub
+                </button>
+              </div>
+            </section>
+          </div>
+
+          <p class="updates-foot">
+            <span>Glint is free and open source under the MIT License.</span>
+            <button class="link-btn" id="open-repo" type="button">
+              github.com/xAaronEXE/glint
+              <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+            </button>
+          </p>
+        </section>
+      </main>
+    </div>
+
+    <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+    <!-- CLIP VIEWER -->
+    <dialog class="dialog clip-dialog" id="clip-dialog" aria-labelledby="clip-dialog-title">
+      <div class="dialog-head">
+        <div class="dialog-head-copy">
+          <h2 id="clip-dialog-title">Clip</h2>
+          <p id="clip-dialog-meta"></p>
+        </div>
+        <button class="icon-button" id="clip-dialog-close" type="button" aria-label="Close clip viewer">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </div>
+      <div class="clip-dialog-body">
+        <div class="clip-player">
+          <video id="clip-video" controls playsinline preload="metadata"></video>
+          <div class="player-fallback" id="player-fallback" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+            <p id="player-fallback-text">This preview cannot play in the current view, but the file is safe in your clips folder.</p>
+            <button class="btn btn-secondary btn-small" id="player-fallback-reveal" type="button">Show in folder</button>
+          </div>
+        </div>
+        <aside class="clip-inspector" aria-label="Clip details">
+          <dl class="clip-facts">
+            <div><dt>Length</dt><dd id="clip-fact-duration">—</dd></div>
+            <div><dt>File size</dt><dd id="clip-fact-size">—</dd></div>
+            <div><dt>Resolution</dt><dd id="clip-fact-resolution">—</dd></div>
+            <div><dt>Frame rate</dt><dd id="clip-fact-fps">—</dd></div>
+            <div><dt>Codec</dt><dd id="clip-fact-codec">—</dd></div>
+            <div><dt>Saved</dt><dd id="clip-fact-saved">—</dd></div>
+          </dl>
+
+          <div class="clip-actions">
+            <button class="btn btn-secondary btn-small" id="clip-reveal" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+              Show in folder
+            </button>
+            <button class="btn btn-secondary btn-small" id="clip-copy" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
+              <span id="clip-copy-label">Copy path</span>
+            </button>
+            <button class="btn btn-secondary btn-small" id="clip-pin" type="button" aria-pressed="false">
+              <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg>
+              <span id="clip-pin-label">Pin clip</span>
+            </button>
+            <button class="btn btn-secondary btn-small" id="clip-rename" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>
+              Rename
+            </button>
+            <button class="btn btn-secondary btn-small" id="clip-delete" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>
+              Delete
+            </button>
+          </div>
+
+          <div class="trim-box">
+            <h3>
+              <svg class="icon" aria-hidden="true"><use href="#i-scissors"/></svg>
+              Trim a copy
+            </h3>
+            <p>Keep a shorter version. The original stays untouched.</p>
+            <div class="trim-row">
+              <label for="trim-start">Start</label>
+              <input class="range" id="trim-start" type="range" min="0" max="30000" step="100" value="0">
+              <output id="trim-start-label" for="trim-start">0:00.0</output>
+            </div>
+            <div class="trim-row">
+              <label for="trim-end">End</label>
+              <input class="range" id="trim-end" type="range" min="0" max="30000" step="100" value="30000">
+              <output id="trim-end-label" for="trim-end">0:30.0</output>
+            </div>
+            <button class="btn btn-secondary trim-save" id="trim-save" type="button">
+              <span class="spinner" id="trim-spinner" hidden aria-hidden="true"></span>
+              <svg class="icon" id="trim-save-icon" aria-hidden="true"><use href="#i-scissors"/></svg>
+              <span id="trim-save-label">Save trimmed copy</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+    </dialog>
+
+    <!-- CONFIRM -->
+    <dialog class="dialog small-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button class="btn btn-secondary" id="confirm-cancel" type="button">Cancel</button>
+        <button class="btn btn-danger" id="confirm-ok" type="button">Confirm</button>
+      </div>
+    </dialog>
+
+    <!-- RENAME -->
+    <dialog class="dialog small-dialog" id="rename-dialog" aria-labelledby="rename-title">
+      <h2 id="rename-title">Rename clip</h2>
+      <p>Use a short name you will recognize later. The file extension stays the same.</p>
+      <label class="sr-only" for="rename-input">Clip name</label>
+      <input class="text-input" id="rename-input" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="Clip name">
+      <p class="field-error" id="rename-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn btn-secondary" id="rename-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="rename-ok" type="button">Save name</button>
+      </div>
+    </dialog>
+  </div>
+
+  <script src="mock.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

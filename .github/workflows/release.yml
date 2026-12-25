@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.0.0 or v1.1.0-beta.1"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync app version from tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $version = $tag.TrimStart("v")
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag must look like v1.2.3 or v1.2.3-beta.1 (got '$tag')."
+          }
+          function Update-Version([string]$path, [string]$pattern) {
+            $full = Join-Path (Get-Location) $path
+            $text = Get-Content $full -Raw
+            $rx = [System.Text.RegularExpressions.Regex]::new($pattern)
+            $next = $rx.Replace($text, '${1}' + $version + '${2}', 1)
+            if ($next -eq $text) { throw "No version field found in $path." }
+            [System.IO.File]::WriteAllText($full, $next)
+          }
+          Update-Version "src-tauri/tauri.conf.json" '("version"\s*:\s*")[^"]+(")'
+          Update-Version "package.json" '("version"\s*:\s*")[^"]+(")'
+          Update-Version "src-tauri/Cargo.toml" '(?m)^(version\s*=\s*")[^"]+(")'
+          Write-Host "Set app version to $version"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install frontend tooling
+        run: npm install
+      - name: Fetch FFmpeg engine
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+      - name: Build installer
+        run: npm run build
+      - name: Checksums and notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $version = $tag.TrimStart("v")
+          $installer = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Copy-Item $installer.FullName "Glint_${version}_x64-setup.exe"
+          $hash = (Get-FileHash "Glint_${version}_x64-setup.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  Glint_${version}_x64-setup.exe" | Set-Content "SHA256SUMS.txt" -Encoding ascii
+          $prerelease = $version.Contains("-")
+          @"
+          ## Glint $version
+
+          Windows 10/11 · x64 · WebView2 · FFmpeg engine included
+
+          ### Install
+          1. Download ``Glint_${version}_x64-setup.exe``.
+          2. Run it. The installer replaces the old version in place and keeps your settings and clips.
+
+          The Stable channel takes builds without a suffix. The Beta channel also takes preview builds such as ``v1.1.0-beta.1``.
+          "@ | Set-Content "release-notes.md" -Encoding utf8
+          "PRERELEASE=$($prerelease.ToString().ToLower())" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          "TAG=$tag" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          "VERSION=$version" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          "ASSET=Glint_${version}_x64-setup.exe" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $flags = @()
+          if ($env:PRERELEASE -eq "true") { $flags += "--prerelease" }
+          $notes = Get-Content "release-notes.md" -Raw
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $env:ASSET "SHA256SUMS.txt" --clobber
+            gh release edit $env:TAG --title "Glint $env:VERSION" --notes "$notes" @flags
+          } else {
+            gh release create $env:TAG $env:ASSET "SHA256SUMS.txt" --title "Glint $env:VERSION" --notes "$notes" @flags
+          }

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Frontend design detector
+        run: npx --yes impeccable@latest detect ui/
+        continue-on-error: true
+      - name: Fetch FFmpeg engine
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+      - name: Cargo check
+        working-directory: src-tauri
+        run: cargo check --locked
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --locked -- -D warnings
