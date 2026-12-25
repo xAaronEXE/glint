@@ -2,6 +2,22 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
+## [1.1.0] — 2026-12-25
+
+Stable release with the new clip editor, replacing the `v1.1.0-beta.1` pre-release.
+
+### Clip editor
+
+- New editor in the Library viewer: timeline scrubber with playhead and selected range, **Play selection**, **Set start** and **Set end**, `I` and `O` keys, and Start/End sliders. Arrow keys, Home, and End move the playhead.
+- Frame presets: Original, 16:9, 1:1, 9:16, and 4:5. Each preset uses a center crop that keeps the source aspect.
+- Speed presets: 0.5×, 1×, 1.5×, and 2×. Video and audio stay in step.
+- Looks: Original, Vivid, Warm, Cool, and Mono.
+- Sound can be kept or muted. Clips without an audio track save silently.
+- The preview shows the chosen frame shape, look, speed, and mute state before you save.
+- **Save edited copy** exports a new MP4 (`Glint_<date>_<time>_edit.mp4`) with H.264 CRF 20 and AAC 192 kbps unless muted. The original clip is never changed. Edited copies are marked as edited in the library.
+- **Reset** returns all choices to the full, unedited clip.
+- Trimmed copies made by earlier versions stay in the library and remain playable. The old trim-only controls and `trim_clip` command are replaced by this editor and `edit_clip`.
+
 ## [1.0.0] — 2026-12-25
 
 First public release.

@@ -104,7 +104,7 @@
       bufferDir: 'C:\\Users\\Demo\\AppData\\Local\\Glint\\buffer',
       logFile: 'C:\\Users\\Demo\\AppData\\Roaming\\Glint\\glint.log',
     };
-    const version = '1.0.0';
+    const version = '1.1.0';
     const repoUrl = 'https://github.com/xAaronEXE/glint';
     const now = Date.now();
 
@@ -122,20 +122,21 @@
         pinned: true, thumbnail: mockThumb(1), source: 'buffer',
       },
       {
-        id: 'Glint_2026-12-23_16-48-05_trim', path: 'C:\\Users\\Demo\\Videos\\Glint\\Glint_2026-12-23_16-48-05_trim.mp4',
-        fileName: 'Glint_2026-12-23_16-48-05_trim.mp4', title: 'Glint_2026-12-23_16-48-05_trim', createdAt: now - 26 * 3600 * 1000,
+        id: 'Glint_2026-12-23_16-48-05_edit', path: 'C:\\Users\\Demo\\Videos\\Glint\\Glint_2026-12-23_16-48-05_edit.mp4',
+        fileName: 'Glint_2026-12-23_16-48-05_edit.mp4', title: 'Glint_2026-12-23_16-48-05_edit', createdAt: now - 26 * 3600 * 1000,
         durationMs: 18400, sizeBytes: Math.round(34.1 * MB), width: 2560, height: 1440, fps: 60, codec: 'h264', encoder: 'libx264',
-        pinned: false, thumbnail: mockThumb(2), source: 'trim',
+        pinned: false, thumbnail: mockThumb(2), source: 'edit',
       },
     ];
 
     const logs = [
-      '[21:10:02] Glint 1.0.0 started. Engine: FFmpeg 7.1 essentials.',
+      '[21:10:02] Glint 1.1.0 started. Engine: FFmpeg 7.1 essentials.',
       '[21:10:02] Buffer start requested.',
       '[21:10:03] Starting buffer: NVIDIA NVENC · H.264 / Desktop Duplication / 60 fps / 16 Mbps / 120s replay / audio on',
       '[21:10:04] Buffer is live with NVIDIA NVENC and Desktop Duplication. First frames are in the ring.',
       '[21:14:06] Clip saved: Glint_2026-12-24_21-14-08.mp4 (30.0s, 58.6 MB)',
       '[21:15:20] Storage cap: removed 0.0 MB of old clips.',
+      '[21:22:40] Saved an edited copy: Glint_2026-12-23_16-48-05_edit.mp4',
     ];
 
     function startBuffer() {
@@ -281,17 +282,29 @@
           emit('library-changed', clone(lib));
           return { version: 1, clips: clone(lib) };
         }
-        case 'trim_clip': {
+        case 'edit_clip': {
           const clip = lib.find((item) => item.id === args.id);
           if (!clip) throw new Error('That clip is no longer in the library.');
-          if (args.endMs - args.startMs < 500) throw new Error('Choose a range of at least half a second.');
-          await sleep(900);
+          const o = args.options || {};
+          const start = Math.max(0, Number(o.startMs) || 0);
+          const end = Number(o.endMs) > 0 ? Math.min(Number(o.endMs), clip.durationMs) : clip.durationMs;
+          if (end - start < 500) throw new Error('Choose a range of at least half a second.');
+          await sleep(1100);
           const created = Date.now();
-          const stem = 'Glint_trim_' + created;
-          const durationMs = args.endMs - args.startMs;
+          const stamp = new Date(created).toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
+          const stem = 'Glint_' + stamp + '_edit';
+          const speed = [0.5, 1, 1.5, 2].includes(Number(o.speed)) ? Number(o.speed) : 1;
+          const durationMs = Math.max(1, Math.round((end - start) / speed));
+          const ratio = { '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '4:5': 4 / 5 }[o.aspect];
+          let width = clip.width, height = clip.height;
+          if (ratio && width > 0 && height > 0) {
+            if (width / height > ratio) width = Math.max(2, Math.round((height * ratio) / 2) * 2);
+            else height = Math.max(2, Math.round((width / ratio) / 2) * 2);
+          }
+          const audioBytes = o.muted ? 0 : Math.round((24000 * durationMs) / 1000);
           const copy = {
             ...clone(clip), id: stem, title: stem, fileName: stem + '.mp4', path: paths.clipsDir + '\\' + stem + '.mp4', createdAt: created,
-            durationMs, sizeBytes: Math.round((cfg.bitrateMbps * 1e6 / 8) * (durationMs / 1000)), source: 'trim', encoder: 'libx264',
+            durationMs, width, height, sizeBytes: Math.round((cfg.bitrateMbps * 1e6 / 8) * (durationMs / 1000)) + audioBytes, source: 'edit', encoder: 'libx264',
           };
           lib.unshift(copy);
           emit('library-changed', clone(lib));
@@ -310,12 +323,12 @@
             };
           }
           return {
-            channel: 'beta', currentVersion: version, latestVersion: '1.1.0-beta.1', available: true, status: 'available',
-            title: 'Glint 1.1.0-beta.1', publishedAt: new Date().toISOString(), htmlUrl: 'https://github.com/xAaronEXE/glint/releases/tag/v1.1.0-beta.1',
-            notes: "## What's new\n\n- New: auto-detect your game's display when it changes.\n- Improved: faster clip export on long replay buffers.\n- Improved: clearer recovery messages when a driver blocks capture.\n\n## Fixes\n\n- Fixed: microphone could stay silent after switching headsets.\n- Fixed: library search ignored renamed clips.\n\nEvery installer is published with a SHA-256 checksum.",
-            assetName: 'Glint_1.1.0-beta.1_x64-setup.exe',
-            assetUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.1.0-beta.1/Glint_1.1.0-beta.1_x64-setup.exe',
-            assetSize: 52400000, checksumUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.1.0-beta.1/SHA256SUMS.txt',
+            channel: 'beta', currentVersion: version, latestVersion: '1.2.0-beta.1', available: true, status: 'available',
+            title: 'Glint 1.2.0-beta.1', publishedAt: new Date().toISOString(), htmlUrl: 'https://github.com/xAaronEXE/glint/releases/tag/v1.2.0-beta.1',
+            notes: "## What's new\n\n- Preview: the next set of Glint editor improvements.\n- Improved: timeline scrubbing and faster preview seeking.\n\nBeta builds may change before the next stable release. Every installer is published with a SHA-256 checksum.",
+            assetName: 'Glint_1.2.0-beta.1_x64-setup.exe',
+            assetUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.2.0-beta.1/Glint_1.2.0-beta.1_x64-setup.exe',
+            assetSize: 52400000, checksumUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.2.0-beta.1/SHA256SUMS.txt',
             preview: true,
           };
         }

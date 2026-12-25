@@ -252,7 +252,7 @@ pub fn run() {
             commands::delete_clip,
             commands::set_pinned,
             commands::rename_clip,
-            commands::trim_clip,
+            commands::edit_clip,
             commands::check_update,
             commands::install_update,
             commands::open_repo_url,

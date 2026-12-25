@@ -41,7 +41,7 @@ Accent themes (user setting): Mint (default), Ice, Ember. Each only changes `--a
 - Frameless window, 1280 × 820 default, minimum 1040 × 680. Titlebar 54 px; sidebar 216 px; content gutter 32 px. The window frame is painted on `body` with a 1 px overlay border, so the app shell itself is not a card.
 - Sidebar: brand in the titlebar, four routes (Studio, Library, Settings, Updates), and a live engine card pinned to the bottom. The Updates route carries a 9 px status dot: light green (`--mint`) when up to date, yellow (`--amber`) when an update is ready, pulsing amber while checking, coral when a check fails, neutral before the first check. The tooltip and accessible name of the route state the same status in words, and the Updates page repeats it as a text badge, so colour is never the only signal.
 - Studio: title row; a two-column grid with the large replay lens panel (minmax 0, 1fr) and a 296px stack (session health, clip length, always-ready); then recent clips.
-- Library: header with search and sort, storage meter, responsive card grid (auto-fill, min 236px), dialog viewer for a selected clip.
+- Library: header with search and sort, storage meter, responsive card grid (auto-fill, min 236px), dialog viewer for a selected clip with a preview column (video frame over a timeline scrubber and range controls) and an inspector column (facts, clip actions, editor tools, sticky save bar).
 - Settings: a 188px category rail plus a single comfortable form column (max 760px). Grouped rows separated by hairlines. No nested cards; the Studio panels are the only cards inside the shell.
 - Breakpoint at 1160px stacks the Studio side stack below the replay panel and tightens gutters. Below 900px the settings rail becomes horizontal and the clip viewer stacks. The app remains usable at 1040px width.
 - Radii: 20 px for glass panels, 16–18 px for solid panels and clip cards, 12 px for inputs and buttons, 999 px for status pills only. Shadows use offset and blur; no zero-offset glow halos.
@@ -60,7 +60,7 @@ Accent themes (user setting): Mint (default), Ice, Ember. Each only changes `--a
 - **Inputs:** 40px tall, radius 10, raised ink fill, full border, mint focus ring (2px offset), no placeholder-as-label. Selects use a custom chevron.
 - **Switch:** 40 × 24 track with a clear knob, label and helper text beside it; keyboard operable via a real checkbox.
 - **Range:** thin track with filled accent portion and a 18px thumb; the current value is always printed beside the label.
-- **Segmented control:** raised pill group for 2–4 mutually exclusive options.
+- **Segmented control:** raised pill group for 2–5 mutually exclusive options.
 - **Status:** dot + word + detail, never color alone. Live = mint pulse, Starting/Recovering = amber, Error = coral, Off = neutral. Update badge: up to date = mint, update available = amber, checking = amber, error = coral, with the state written beside the dot.
 - **Icons:** authored 24px stroke SVGs, 1.8 stroke, round caps and joins, from one sprite. No emoji or Unicode glyphs as icons.
 - **Toasts:** bottom-right stacked, 320px max, icon + one or two lines, auto-dismiss 4s (errors 7s), ARIA live region.

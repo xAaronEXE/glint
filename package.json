@@ -1,6 +1,6 @@
 {
   "name": "glint",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Instant replay clips, without the weight.",
   "license": "MIT",

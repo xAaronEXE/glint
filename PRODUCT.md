@@ -24,7 +24,7 @@ An open-source, local-first instant replay recorder that feels like a polished c
 
 ## Operating Context
 
-Runs in the Windows system tray on Windows 10/11. The user plays a game or works on the desktop, then presses F8 (or another chosen key) to save a clip. Clips land in a local folder, are listed in a library with preview, trim, pin, rename, and delete tools, and are managed by a storage cap. Updates arrive from GitHub Releases through a chosen Stable or Beta channel; a small sidebar dot turns light green when Glint is current and yellow when a new release is ready. Updates replace the old version in place instead of leaving old build files behind.
+Runs in the Windows system tray on Windows 10/11. The user plays a game or works on the desktop, then presses F8 (or another chosen key) to save a clip. Clips land in a local folder, are listed in a library with preview, a clip editor, pin, rename, and delete tools, and are managed by a storage cap. Updates arrive from GitHub Releases through a chosen Stable or Beta channel; a small sidebar dot turns light green when Glint is current and yellow when a new release is ready. Updates replace the old version in place instead of leaving old build files behind.
 
 ## Capabilities and Constraints
 
@@ -33,7 +33,7 @@ Runs in the Windows system tray on Windows 10/11. The user plays a game or works
 - Native WASAPI loopback for desktop audio and WASAPI capture for a microphone, mixed directly into the encoder through a local pipe. No virtual audio cable.
 - Configurable display, frame rate, resolution, bitrate, codec, encoder, cursor, clip length, replay length, hotkeys, save folder, storage cap, startup behavior, appearance, and update channel.
 - One global save hotkey plus an optional toggle-buffer hotkey. Tray controls for show, save, toggle, and quit.
-- Library: search, sort, preview, trim copy, pin, rename, reveal in Explorer, copy path, delete. Pinned clips are never auto-deleted.
+- Library: search, sort, preview, clip editor (range, frame crop, speed, look, mute; saves a new copy and keeps the original), pin, rename, reveal in Explorer, copy path, delete. Pinned clips are never auto-deleted.
 - Bundled FFmpeg engine in release installers. First-run source builds may use a system FFmpeg on PATH or `GLINT_FFMPEG`.
 - Windows-only. GitHub repository: https://github.com/xAaronEXE/glint. License: MIT (the bundled FFmpeg binary keeps its own license).
 
@@ -51,7 +51,7 @@ Competitive research and technical validation notes live in `docs/RESEARCH.md`. 
 2. Quiet by default: no account, no uploads, no clutter, and low background cost.
 3. The user is in control: every capture, audio, storage, startup, and update choice is visible and reversible.
 4. One clear action: saving a clip is always the most obvious thing on screen.
-5. Finish the moment: finding, previewing, trimming, and keeping a clip should feel like one continuous flow.
+5. Finish the moment: finding, previewing, editing, and keeping a clip should feel like one continuous flow.
 
 ## Accessibility & Inclusion
 

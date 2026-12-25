@@ -383,16 +383,15 @@ pub fn rename_clip(state: State<AppState>, id: String, name: String) -> Result<L
 }
 
 #[tauri::command]
-pub async fn trim_clip(
+pub async fn edit_clip(
     state: State<'_, AppState>,
     id: String,
-    start_ms: u64,
-    end_ms: u64,
+    options: clips::EditOptions,
 ) -> Result<Clip, String> {
     let shared = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || clips::trim_clip(&shared, &id, start_ms, end_ms))
+    tauri::async_runtime::spawn_blocking(move || clips::edit_clip(&shared, &id, &options))
         .await
-        .map_err(|e| format!("The trim task stopped unexpectedly ({e})."))?
+        .map_err(|e| format!("The edit task stopped unexpectedly ({e})."))?
 }
 
 #[tauri::command]

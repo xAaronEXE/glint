@@ -68,6 +68,31 @@ pub struct MediaProbe {
     pub height: u32,
     pub fps: f64,
     pub codec: String,
+    pub has_audio: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditOptions {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub aspect: String,
+    pub speed: f64,
+    pub muted: bool,
+    pub look: String,
+}
+
+impl Default for EditOptions {
+    fn default() -> Self {
+        Self {
+            start_ms: 0,
+            end_ms: 0,
+            aspect: "original".into(),
+            speed: 1.0,
+            muted: false,
+            look: "original".into(),
+        }
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -156,6 +181,9 @@ pub fn probe_media(ffmpeg: &str, file: &Path) -> Result<MediaProbe, String> {
                 let stamp = rest.split(',').next().unwrap_or("").trim();
                 probe.duration_ms = parse_duration_ms(stamp).unwrap_or(0);
             }
+        }
+        if !probe.has_audio && trimmed.starts_with("Stream") && trimmed.contains("Audio:") {
+            probe.has_audio = true;
         }
         if probe.width == 0 && trimmed.starts_with("Stream") && trimmed.contains("Video:") {
             let after = trimmed.split("Video:").nth(1).unwrap_or("").trim();
@@ -413,8 +441,52 @@ fn clip_stem_now() -> String {
     format!("Glint_{}", Local::now().format("%Y-%m-%d_%H-%M-%S"))
 }
 
-fn trim_stem_now() -> String {
-    format!("Glint_{}_trim", Local::now().format("%Y-%m-%d_%H-%M-%S"))
+fn edit_stem_now() -> String {
+    format!("Glint_{}_edit", Local::now().format("%Y-%m-%d_%H-%M-%S"))
+}
+
+const EDIT_ASPECTS: [&str; 5] = ["original", "16:9", "1:1", "9:16", "4:5"];
+const EDIT_SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
+const EDIT_LOOKS: [&str; 5] = ["original", "vivid", "warm", "cool", "mono"];
+
+fn even_dimension(value: u32) -> u32 {
+    (value & !1).max(2)
+}
+
+/// Center-crops the frame to the requested aspect ratio.
+fn crop_for_aspect(aspect: &str, width: u32, height: u32) -> Option<String> {
+    let ratio = match aspect {
+        "16:9" => 16.0 / 9.0,
+        "1:1" => 1.0,
+        "9:16" => 9.0 / 16.0,
+        "4:5" => 4.0 / 5.0,
+        _ => return None,
+    };
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let (raw_w, raw_h) = if width as f64 / height as f64 > ratio {
+        (height as f64 * ratio, height as f64)
+    } else {
+        (width as f64, width as f64 / ratio)
+    };
+    let crop_w = even_dimension(raw_w.round() as u32).min(even_dimension(width));
+    let crop_h = even_dimension(raw_h.round() as u32).min(even_dimension(height));
+    let x = (width - crop_w) / 2;
+    let y = (height - crop_h) / 2;
+    Some(format!("crop={crop_w}:{crop_h}:{x}:{y}"))
+}
+
+/// Look filters for export. Warm and cool use channel gains that match the
+/// preview matrices in `ui/index.html` (#look-warm, #look-cool).
+fn look_filter(look: &str) -> Option<&'static str> {
+    match look {
+        "vivid" => Some("eq=saturation=1.25:contrast=1.06"),
+        "warm" => Some("colorchannelmixer=rr=1.08:gg=1.02:bb=0.92"),
+        "cool" => Some("colorchannelmixer=rr=0.94:gg=1:bb=1.08"),
+        "mono" => Some("hue=s=0,eq=contrast=1.05"),
+        _ => None,
+    }
 }
 
 fn concat_list_line(path: &Path) -> String {
@@ -794,10 +866,14 @@ pub fn rename_clip(shared: &Arc<Shared>, id: &str, new_name: &str) -> Result<Lib
     Ok(snapshot)
 }
 
-pub fn trim_clip(shared: &Arc<Shared>, id: &str, start_ms: u64, end_ms: u64) -> Result<Clip, String> {
+/// Makes an edited copy of a clip: trims the range, crops to an aspect ratio,
+/// changes speed, applies a color look, and can mute the audio. The source
+/// clip is never changed.
+pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Result<Clip, String> {
     if !shared.tools.found {
-        return Err("The FFmpeg engine is missing, so trimming is unavailable.".into());
+        return Err("The FFmpeg engine is missing, so editing is unavailable.".into());
     }
+    let ffmpeg = shared.tools.ffmpeg_path.clone();
     let source = {
         let lib = shared.library.lock().unwrap_or_else(|e| e.into_inner());
         lib.clips
@@ -810,69 +886,116 @@ pub fn trim_clip(shared: &Arc<Shared>, id: &str, start_ms: u64, end_ms: u64) -> 
     if !src_path.is_file() {
         return Err("The clip file is missing from disk.".into());
     }
-    if end_ms <= start_ms || end_ms - start_ms < 500 {
+    let probe = probe_media(&ffmpeg, &src_path).unwrap_or_default();
+    let duration_ms = if probe.duration_ms > 0 { probe.duration_ms } else { source.duration_ms };
+    let width = if probe.width > 0 { probe.width } else { source.width };
+    let height = if probe.height > 0 { probe.height } else { source.height };
+    if duration_ms < 500 {
+        return Err("This clip is too short to edit.".into());
+    }
+    let start_ms = options.start_ms.min(duration_ms - 500);
+    let end_ms = if options.end_ms == 0 { duration_ms } else { options.end_ms.min(duration_ms) };
+    if end_ms < start_ms + 500 {
         return Err("Choose a range of at least half a second.".into());
     }
-    if source.duration_ms > 0 && start_ms > source.duration_ms.saturating_sub(500) {
-        return Err("The trim start is at the end of the clip.".into());
-    }
-    let end_ms = if source.duration_ms > 0 {
-        end_ms.min(source.duration_ms)
+    let speed = if EDIT_SPEEDS.iter().any(|s| (s - options.speed).abs() < 0.001) {
+        options.speed
     } else {
-        end_ms
+        1.0
     };
-    if end_ms <= start_ms {
-        return Err("Choose a valid trim range.".into());
-    }
-    let start_s = start_ms as f64 / 1000.0;
-    let dur_s = (end_ms - start_ms) as f64 / 1000.0;
+    let aspect = if EDIT_ASPECTS.contains(&options.aspect.as_str()) {
+        options.aspect.as_str()
+    } else {
+        "original"
+    };
+    let look = if EDIT_LOOKS.contains(&options.look.as_str()) {
+        options.look.as_str()
+    } else {
+        "original"
+    };
+    let keep_audio = probe.has_audio && !options.muted;
 
+    let mut filters: Vec<String> = Vec::new();
+    if let Some(crop) = crop_for_aspect(aspect, width, height) {
+        filters.push(crop);
+    }
+    if let Some(effect) = look_filter(look) {
+        filters.push(effect.to_string());
+    }
+    if (speed - 1.0).abs() > 0.001 {
+        filters.push(format!("setpts={:.6}*PTS", 1.0 / speed));
+    }
+
+    let start_s = start_ms as f64 / 1000.0;
+    let range_s = (end_ms - start_ms) as f64 / 1000.0;
     let dir = src_path
         .parent()
         .ok_or_else(|| "The clip folder is unavailable.".to_string())?
         .to_path_buf();
-    let stem = unique_stem(&dir, &trim_stem_now());
+    let stem = unique_stem(&dir, &edit_stem_now());
     let part_path = dir.join(format!("{stem}.part.mp4"));
     let final_path = dir.join(format!("{stem}.mp4"));
 
-    let output = hidden_command(&shared.tools.ffmpeg_path)
-        .args(["-hide_banner", "-loglevel", "warning", "-y", "-ss", &format!("{start_s:.3}"), "-i"])
+    let mut command = hidden_command(&ffmpeg);
+    // Both -ss and -t limit the input read, so speed changes do not shorten or
+    // lengthen the chosen range in the output.
+    command
+        .args(["-hide_banner", "-loglevel", "warning", "-y", "-ss", &format!("{start_s:.3}"), "-t", &format!("{range_s:.3}"), "-i"])
         .arg(&src_path)
-        .args(["-t", &format!("{dur_s:.3}"), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
+        .args(["-map", "0:v:0"]);
+    if keep_audio {
+        command.args(["-map", "0:a:0?"]);
+    } else {
+        command.arg("-an");
+    }
+    if !filters.is_empty() {
+        command.args(["-vf", &filters.join(",")]);
+    }
+    command.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]);
+    if keep_audio && (speed - 1.0).abs() > 0.001 {
+        command.args(["-af", &format!("atempo={speed:.3}")]);
+    }
+    if keep_audio {
+        command.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    let output = command
+        .args(["-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
         .arg(&part_path)
         .output()
-        .map_err(|e| format!("The trim could not start: {e}"))?;
+        .map_err(|e| format!("The edit could not start: {e}"))?;
     if !output.status.success() {
         let _ = fs::remove_file(&part_path);
         let err = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = err.lines().rev().take(3).collect();
-        return Err(format!("The trim failed. {}", tail.into_iter().rev().collect::<Vec<_>>().join(" ")));
+        return Err(format!("The edit failed. {}", tail.into_iter().rev().collect::<Vec<_>>().join(" ")));
     }
     if !part_path.is_file() || fs::metadata(&part_path).map(|m| m.len() == 0).unwrap_or(true) {
         let _ = fs::remove_file(&part_path);
-        return Err("The trim produced an empty file.".into());
+        return Err("The edit produced an empty file.".into());
     }
     fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&part_path);
-        format!("Could not finish the trimmed clip: {e}")
+        format!("Could not finish the edited clip: {e}")
     })?;
 
-    let info = probe_media(&shared.tools.ffmpeg_path, &final_path).unwrap_or_default();
+    let info = probe_media(&ffmpeg, &final_path).unwrap_or_default();
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let new_id = stem.clone();
     let thumb_path = thumb_for(&shared.paths, &new_id);
-    let thumbnail = if make_thumbnail(&shared.tools.ffmpeg_path, &final_path, &thumb_path, info.duration_ms) {
+    let thumbnail = if make_thumbnail(&ffmpeg, &final_path, &thumb_path, info.duration_ms) {
         thumb_path.to_string_lossy().to_string()
     } else {
         String::new()
     };
+    let expected_ms = ((end_ms - start_ms) as f64 / speed).round() as u64;
+    let final_duration = if info.duration_ms > 0 { info.duration_ms } else { expected_ms.max(1) };
     let clip = Clip {
         id: new_id,
         path: final_path.to_string_lossy().to_string(),
         file_name: format!("{stem}.mp4"),
         title: stem,
         created_at: now_ms(),
-        duration_ms: info.duration_ms.max(end_ms - start_ms),
+        duration_ms: final_duration,
         size_bytes: size,
         width: info.width,
         height: info.height,
@@ -881,7 +1004,7 @@ pub fn trim_clip(shared: &Arc<Shared>, id: &str, start_ms: u64, end_ms: u64) -> 
         encoder: "libx264".into(),
         pinned: source.pinned,
         thumbnail,
-        source: "trim".into(),
+        source: "edit".into(),
     };
     {
         let mut lib = shared.library.lock().unwrap_or_else(|e| e.into_inner());
@@ -890,7 +1013,7 @@ pub fn trim_clip(shared: &Arc<Shared>, id: &str, start_ms: u64, end_ms: u64) -> 
     save_library(shared)?;
     let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     cleanup_storage(shared, &cfg);
-    shared.log(format!("Trimmed a copy: {}", clip.file_name));
+    shared.log(format!("Saved an edited copy: {}", clip.file_name));
     emit_library(shared);
     Ok(clip)
 }

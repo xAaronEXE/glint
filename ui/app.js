@@ -44,7 +44,8 @@
     hotkeyTarget: null, hotkeyHintTimer: 0, savingCount: 0, saveBusy: false, lastClipFailureAt: 0,
     updateUi: { checking: false, error: null, progress: null, installing: false },
     lastUpdateCheckAt: 0, notifiedUpdateVersion: '', updateRequest: 0, updateChannelBusy: false,
-    trim: { start: 0, end: 0, duration: 0, busy: false }, renameClipId: null, renameBusy: false,
+    edit: { clipId: null, start: 0, end: 0, duration: 0, busy: false, aspect: 'original', speed: 1, muted: false, look: 'original', previewTime: 0, playing: false, timer: 0, width: 0, height: 0 },
+    renameClipId: null, renameBusy: false,
     confirmResolver: null, diagnostics: null, diagnosticsLoadedFor: 0,
     statusInFlight: false, diskInFlight: false, booted: false,
   };
@@ -136,7 +137,8 @@
 
   function clipDisplayTitle(clip) {
     const title = String(clip.title || '');
-    if (/^Glint_trim_/.test(title) || clip.source === 'trim' && /^Glint_/.test(title)) return 'Trimmed copy';
+    if (clip.source === 'edit' && /^Glint_/.test(title)) return 'Edited copy';
+    if (/^Glint_trim_/.test(title) || (clip.source === 'trim' && /^Glint_/.test(title))) return 'Trimmed copy';
     if (/^Glint_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}/.test(title)) return 'Instant replay';
     return title || clip.fileName || 'Clip';
   }
@@ -684,7 +686,7 @@
     if (!query) return true;
     const haystack = [
       clipDisplayTitle(clip), clip.fileName, clip.title, formatDate(clip.createdAt), `${clip.width} × ${clip.height}`, `${clip.width}x${clip.height}`,
-      clip.codec, clip.source === 'trim' ? 'trimmed copy' : 'instant replay',
+      clip.codec, clip.source === 'edit' ? 'edited copy' : clip.source === 'trim' ? 'trimmed copy' : 'instant replay',
     ].join(' ').toLowerCase();
     return query.split(/\s+/).filter(Boolean).every((part) => haystack.includes(part));
   }
@@ -1087,6 +1089,17 @@
       saveHotkey(target, [...mods, base].join('+'));
       return;
     }
+    const clipDialog = $('#clip-dialog');
+    if (clipDialog && clipDialog.open && !state.edit.busy && !event.ctrlKey && !event.altKey && !event.metaKey && !$('#confirm-dialog').open && !$('#rename-dialog').open) {
+      const el = event.target;
+      const typing = el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !['radio', 'checkbox', 'range'].includes(el.type)));
+      const key = String(event.key || '').toLowerCase();
+      if (!typing && (key === 'i' || key === 'o')) {
+        event.preventDefault();
+        setEditBound(key === 'i' ? 'start' : 'end');
+        return;
+      }
+    }
     if (!IS_TAURI) {
       const typing = event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
       if (typing) return;
@@ -1160,19 +1173,15 @@
       : 'Browser preview: in Glint for Windows this clip plays here. The real app uses your local MP4 file.');
     $('#player-fallback-reveal').textContent = IS_TAURI ? 'Show in folder' : 'Mock preview';
 
-    // Trim sliders
+    // Editor state for this clip
     const duration = Math.max(1, Number(clip.durationMs) || 1000);
-    state.trim = { start: 0, end: duration, duration, busy: false };
-    const startRange = $('#trim-start');
-    const endRange = $('#trim-end');
-    startRange.max = String(duration);
-    endRange.max = String(duration);
-    startRange.disabled = false;
-    endRange.disabled = false;
-    startRange.value = '0';
-    endRange.value = String(duration);
-    setTrimControls();
-    setTrimBusy(false);
+    if (state.edit.timer) clearInterval(state.edit.timer);
+    state.edit = {
+      clipId: clip.id, start: 0, end: duration, duration, busy: false,
+      aspect: 'original', speed: 1, muted: false, look: 'original',
+      previewTime: 0, playing: false, timer: 0,
+      width: Number(clip.width) || 0, height: Number(clip.height) || 0,
+    };
 
     // Reset copy feedback
     const copyLabel = $('#clip-copy-label');
@@ -1182,56 +1191,256 @@
     $('#clip-pin').setAttribute('aria-pressed', clip.pinned ? 'true' : 'false');
 
     dialog.showModal();
+    refreshEditor();
+    requestAnimationFrame(fitPreviewFrame);
     $('#clip-dialog-close').focus();
   }
 
   function closeClipDialog() {
     const dialog = $('#clip-dialog');
-    if (dialog.open) dialog.close();
+    if (!dialog.open) return;
+    if (state.edit.busy) { toast('Saving the edited copy', 'Wait for the copy to finish before closing.', 'info'); return; }
+    dialog.close();
   }
 
-  function setTrimControls() {
-    const { start, end, duration } = state.trim;
+  /* ---------- Clip editor ---------- */
+
+  const EDIT_LOOK_CSS = {
+    original: 'none',
+    vivid: 'saturate(1.25) contrast(1.06)',
+    // Warm and cool use the same channel gains as look_filter in clips.rs.
+    warm: 'url(#look-warm)',
+    cool: 'url(#look-cool)',
+    mono: 'grayscale(1) contrast(1.05)',
+  };
+  const EDIT_LOOK_LABELS = { original: 'Original', vivid: 'Vivid', warm: 'Warm', cool: 'Cool', mono: 'Mono' };
+  const EDIT_ASPECT_RATIOS = { '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '4:5': 4 / 5 };
+
+  function speedLabel(speed) {
+    return `${Number(speed) || 1}×`;
+  }
+
+  function editAspectRatio() {
+    const edit = state.edit;
+    if (edit.aspect === 'original') {
+      const w = Number(edit.width) || 0, h = Number(edit.height) || 0;
+      return w > 0 && h > 0 ? w / h : 16 / 9;
+    }
+    return EDIT_ASPECT_RATIOS[edit.aspect] || 16 / 9;
+  }
+
+  function fitPreviewFrame() {
+    const frame = $('#video-frame');
+    const area = $('#video-area');
+    if (!frame || !area) return;
+    const maxW = Math.max(180, area.clientWidth - 28);
+    const maxH = Math.min(410, Math.max(210, Math.round(window.innerHeight * 0.44)));
+    const ratio = editAspectRatio();
+    let width = maxW;
+    let height = width / ratio;
+    if (height > maxH) { height = maxH; width = height * ratio; }
+    frame.style.width = `${Math.round(width)}px`;
+    frame.style.height = `${Math.round(height)}px`;
+  }
+
+  function applyEditorPreview() {
+    const edit = state.edit;
+    const video = $('#clip-video');
+    if (!video) return;
+    video.style.filter = EDIT_LOOK_CSS[edit.look] || 'none';
+    video.muted = !!edit.muted;
+    try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
+    fitPreviewFrame();
+  }
+
+  function refreshTimelineUi() {
+    const edit = state.edit;
+    const duration = Math.max(1, edit.duration);
+    const time = clamp(edit.previewTime, 0, duration);
+    const pct = (value) => clamp((value / duration) * 100, 0, 100);
+    $('#timeline-playhead').style.left = `${pct(time)}%`;
+    const track = $('#timeline-track');
+    track.setAttribute('aria-valuemax', String(Math.round(duration)));
+    track.setAttribute('aria-valuenow', String(Math.round(time)));
+    track.setAttribute('aria-valuetext', `${formatTrimTime(time)} of ${formatTrimTime(duration)}`);
+    setText($('#timeline-current'), formatTrimTime(time));
+    setText($('#timeline-total'), formatTrimTime(duration));
+  }
+
+  function updatePlayButton() {
+    const edit = state.edit;
+    const playing = !!edit.playing;
+    setText($('#edit-play-label'), playing ? 'Pause' : 'Play selection');
+    const icon = $('#edit-play-icon');
+    if (icon) icon.setAttribute('href', playing ? '#i-pause' : '#i-play');
+    const button = $('#edit-play');
+    button.setAttribute('aria-label', playing ? 'Pause preview' : 'Play the selection');
+    button.disabled = edit.busy || (edit.end - edit.start) < 500;
+  }
+
+  function refreshEditor() {
+    const edit = state.edit;
+    const duration = Math.max(1, edit.duration);
+    const start = clamp(edit.start, 0, duration);
+    const end = clamp(edit.end, start, duration);
+    const pct = (value) => clamp((value / duration) * 100, 0, 100);
     const startRange = $('#trim-start');
     const endRange = $('#trim-end');
-    const pctStart = duration > 0 ? (start / duration) * 100 : 0;
-    const pctEnd = duration > 0 ? (end / duration) * 100 : 0;
+    startRange.max = String(duration);
+    endRange.max = String(duration);
     startRange.value = String(start);
     endRange.value = String(end);
-    startRange.style.setProperty('--fill', `${clamp(pctStart, 0, 100)}%`);
-    endRange.style.setProperty('--fill', `${clamp(pctEnd, 0, 100)}%`);
+    startRange.style.setProperty('--fill', `${pct(start)}%`);
+    endRange.style.setProperty('--fill', `${pct(end)}%`);
+    startRange.setAttribute('aria-valuetext', formatTrimTime(start));
+    endRange.setAttribute('aria-valuetext', formatTrimTime(end));
     setText($('#trim-start-label'), formatTrimTime(start));
     setText($('#trim-end-label'), formatTrimTime(end));
-    $('#trim-save').disabled = state.trim.busy || (end - start) < 500;
+    $('#timeline-band').style.left = `${pct(start)}%`;
+    $('#timeline-band').style.width = `${Math.max(0, pct(end) - pct(start))}%`;
+    $('#timeline-in').style.left = `${pct(start)}%`;
+    $('#timeline-out').style.left = `${pct(end)}%`;
+    refreshTimelineUi();
+
+    $$('input[name="edit-aspect"]').forEach((input) => { input.checked = input.value === edit.aspect; input.disabled = edit.busy; });
+    $$('input[name="edit-speed"]').forEach((input) => { input.checked = Math.abs(Number(input.value) - Number(edit.speed)) < 0.001; input.disabled = edit.busy; });
+    $$('input[name="edit-look"]').forEach((input) => { input.checked = input.value === edit.look; input.disabled = edit.busy; });
+    const keepAudio = $('#edit-keep-audio');
+    keepAudio.checked = !edit.muted;
+    keepAudio.disabled = edit.busy;
+    setText($('#edit-sound-hint'), edit.muted ? 'The new copy is silent' : 'Keep the clip audio');
+
+    const validRange = end - start >= 500;
+    const outMs = (end - start) / (Number(edit.speed) || 1);
+    const parts = [`${formatTrimTime(start)}–${formatTrimTime(end)}`, `${formatTrimTime(outMs)} at ${speedLabel(edit.speed)}`];
+    if (edit.aspect !== 'original') parts.push(`${edit.aspect} frame`);
+    if (edit.look !== 'original') parts.push(EDIT_LOOK_LABELS[edit.look] || edit.look);
+    if (edit.muted) parts.push('muted');
+    setText($('#edit-summary'), `New copy: ${parts.join(' · ')}`);
+
+    startRange.disabled = edit.busy;
+    endRange.disabled = edit.busy;
+    $('#edit-set-in').disabled = edit.busy;
+    $('#edit-set-out').disabled = edit.busy;
+    $('#edit-reset').disabled = edit.busy;
+    $('#edit-save').disabled = edit.busy || !validRange;
+    updatePlayButton();
+    applyEditorPreview();
   }
 
-  function setTrimBusy(busy) {
-    state.trim.busy = busy;
-    setHidden($('#trim-spinner'), !busy);
-    setHidden($('#trim-save-icon'), busy);
-    setText($('#trim-save-label'), busy ? 'Trimming…' : 'Save trimmed copy');
-    $('#trim-save').disabled = busy || (state.trim.end - state.trim.start) < 500;
-    $('#trim-start').disabled = busy;
-    $('#trim-end').disabled = busy;
+  function setEditBusy(busy) {
+    state.edit.busy = busy;
+    setHidden($('#edit-spinner'), !busy);
+    setHidden($('#edit-save-icon'), busy);
+    setText($('#edit-save-label'), busy ? 'Saving copy…' : 'Save edited copy');
+    refreshEditor();
   }
 
-  async function saveTrim() {
+  function pauseEditPlayback() {
+    const edit = state.edit;
+    if (edit.timer) { clearInterval(edit.timer); edit.timer = 0; }
+    edit.playing = false;
+    if (IS_TAURI) { try { $('#clip-video').pause(); } catch (_) { /* ignore */ } }
+    updatePlayButton();
+  }
+
+  function seekEdit(ms) {
+    const edit = state.edit;
+    const time = clamp(Number(ms) || 0, 0, edit.duration);
+    edit.previewTime = time;
+    const video = $('#clip-video');
+    if (IS_TAURI && video.getAttribute('src')) {
+      try { video.currentTime = time / 1000; } catch (_) { /* ignore */ }
+    }
+    refreshTimelineUi();
+  }
+
+  function toggleEditPlayback() {
+    const edit = state.edit;
+    const video = $('#clip-video');
+    if (edit.busy || edit.end - edit.start < 500) return;
+    if (edit.playing) { pauseEditPlayback(); return; }
+    const start = edit.start / 1000;
+    const end = edit.end / 1000;
+    if (!IS_TAURI || !video.getAttribute('src')) {
+      // Browser preview has no video: move the playhead across the selection.
+      edit.playing = true;
+      updatePlayButton();
+      const atEnd = edit.previewTime >= edit.end - 20 || edit.previewTime < edit.start;
+      const begin = atEnd ? edit.start : edit.previewTime;
+      const startAt = performance.now();
+      const wallMs = Math.max(150, (edit.end - begin) / (Number(edit.speed) || 1));
+      edit.timer = setInterval(() => {
+        const t = Math.min(1, (performance.now() - startAt) / wallMs);
+        edit.previewTime = begin + (edit.end - begin) * t;
+        refreshTimelineUi();
+        if (t >= 1) pauseEditPlayback();
+      }, 40);
+      return;
+    }
+    if (video.currentTime < start || video.currentTime >= end - 0.02) {
+      try { video.currentTime = start; } catch (_) { /* ignore */ }
+    }
+    edit.previewTime = clamp(video.currentTime * 1000, edit.start, edit.end);
+    try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
+    video.muted = !!edit.muted;
+    edit.playing = true;
+    updatePlayButton();
+    video.play().catch(() => { edit.playing = false; updatePlayButton(); });
+  }
+
+  function setEditBound(edge) {
+    const edit = state.edit;
+    if (edit.busy) return;
+    if (edit.playing) pauseEditPlayback();
+    const time = Math.round(clamp(edit.previewTime, 0, edit.duration));
+    if (edge === 'start') {
+      edit.start = clamp(time, 0, Math.max(0, edit.end - 500));
+    } else {
+      edit.end = clamp(time, Math.min(edit.duration, edit.start + 500), edit.duration);
+    }
+    refreshEditor();
+  }
+
+  function resetEditor() {
+    const edit = state.edit;
+    if (edit.busy) return;
+    pauseEditPlayback();
+    edit.start = 0;
+    edit.end = edit.duration;
+    edit.aspect = 'original';
+    edit.speed = 1;
+    edit.muted = false;
+    edit.look = 'original';
+    edit.previewTime = 0;
+    const video = $('#clip-video');
+    if (IS_TAURI && video.getAttribute('src')) { try { video.currentTime = 0; } catch (_) { /* ignore */ } }
+    refreshEditor();
+  }
+
+  async function saveEditedCopy() {
     const clip = selectedClip();
-    if (!clip || state.trim.busy) return;
-    const start = Math.round(state.trim.start);
-    const end = Math.round(state.trim.end);
-    if (end - start < 500) { toast('Range too short', 'Keep at least half a second in the trimmed copy.', 'info'); return; }
-    setTrimBusy(true);
+    const edit = state.edit;
+    if (!clip || edit.busy) return;
+    if (edit.end - edit.start < 500) { toast('Range too short', 'Keep at least half a second in the new copy.', 'info'); return; }
+    if (edit.playing) pauseEditPlayback();
+    setEditBusy(true);
     try {
-      const copy = await invoke('trim_clip', { id: clip.id, startMs: start, endMs: end });
+      const copy = await invoke('edit_clip', {
+        id: clip.id,
+        options: {
+          startMs: Math.round(edit.start), endMs: Math.round(edit.end),
+          aspect: edit.aspect, speed: Number(edit.speed), muted: !!edit.muted, look: edit.look,
+        },
+      });
       if (copy && !state.library.some((item) => item.id === copy.id)) { state.library.unshift(copy); renderLibrary(); }
       refreshDisk();
-      toast('Trimmed copy saved', `${copy.fileName} · ${formatLongDuration(copy.durationMs)} · ${formatBytes(copy.sizeBytes)}. The original is unchanged.`, 'success');
+      toast('Edited copy saved', `${copy.fileName} · ${formatLongDuration(copy.durationMs)} · ${formatBytes(copy.sizeBytes)}. The original is unchanged.`, 'success');
       chime();
     } catch (error) {
-      toast('Trim not saved', errorMessage(error), 'error');
+      toast('Edit not saved', errorMessage(error), 'error');
     } finally {
-      setTrimBusy(false);
+      if (state.edit === edit) setEditBusy(false);
     }
   }
 
@@ -1927,11 +2136,18 @@
     // Clip viewer controls
     $('#clip-dialog-close').addEventListener('click', closeClipDialog);
     $('#clip-dialog').addEventListener('close', () => {
+      if (state.edit.timer) { clearInterval(state.edit.timer); state.edit.timer = 0; }
+      state.edit.playing = false;
       const video = $('#clip-video');
       try { video.pause(); video.removeAttribute('src'); video.load(); } catch (_) { /* ignore */ }
       state.selectedClipId = null;
     });
     $('#clip-dialog').addEventListener('click', (event) => { if (event.target === $('#clip-dialog')) closeClipDialog(); });
+    $('#clip-dialog').addEventListener('cancel', (event) => {
+      if (!state.edit.busy) return;
+      event.preventDefault();
+      toast('Saving the edited copy', 'Wait for the copy to finish before closing.', 'info');
+    });
     const video = $('#clip-video');
     video.addEventListener('error', () => {
       if (!IS_TAURI || !$('#clip-dialog').open || !video.getAttribute('src')) return;
@@ -1946,20 +2162,109 @@
     $('#clip-rename').addEventListener('click', openRenameDialog);
     $('#clip-delete').addEventListener('click', deleteSelected);
 
-    // Trim
+    // Clip editor
+    let scrubbing = false;
+    const timelineTrack = $('#timeline-track');
+    const timelineSeek = (event) => {
+      if (!state.edit.duration || state.edit.busy) return;
+      const rect = timelineTrack.getBoundingClientRect();
+      const ratio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      if (state.edit.playing) pauseEditPlayback();
+      seekEdit(ratio * state.edit.duration);
+    };
+    timelineTrack.addEventListener('pointerdown', (event) => {
+      if ((event.button !== undefined && event.button !== 0) || state.edit.busy) return;
+      scrubbing = true;
+      try { timelineTrack.setPointerCapture(event.pointerId); } catch (_) { /* ignore */ }
+      timelineSeek(event);
+    });
+    timelineTrack.addEventListener('pointermove', (event) => { if (scrubbing) timelineSeek(event); });
+    const endScrub = () => { scrubbing = false; };
+    timelineTrack.addEventListener('pointerup', endScrub);
+    timelineTrack.addEventListener('pointercancel', endScrub);
+    timelineTrack.addEventListener('keydown', (event) => {
+      const edit = state.edit;
+      if (!edit.duration || edit.busy) return;
+      const step = event.shiftKey ? 5000 : 1000;
+      let next = edit.previewTime;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next -= step;
+      else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next += step;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = edit.duration;
+      else return;
+      event.preventDefault();
+      if (edit.playing) pauseEditPlayback();
+      seekEdit(next);
+    });
     $('#trim-start').addEventListener('input', (event) => {
+      const edit = state.edit;
       let value = Number(event.target.value);
-      if (value > state.trim.end - 500) value = Math.max(0, state.trim.end - 500);
-      state.trim.start = value;
-      setTrimControls();
+      if (value > edit.end - 500) value = Math.max(0, edit.end - 500);
+      if (edit.playing) pauseEditPlayback();
+      edit.start = value;
+      refreshEditor();
+      seekEdit(value);
     });
     $('#trim-end').addEventListener('input', (event) => {
+      const edit = state.edit;
       let value = Number(event.target.value);
-      if (value < state.trim.start + 500) value = Math.min(state.trim.duration, state.trim.start + 500);
-      state.trim.end = value;
-      setTrimControls();
+      if (value < edit.start + 500) value = Math.min(edit.duration, edit.start + 500);
+      if (edit.playing) pauseEditPlayback();
+      edit.end = value;
+      refreshEditor();
+      seekEdit(value);
     });
-    $('#trim-save').addEventListener('click', saveTrim);
+    $$('input[name="edit-aspect"]').forEach((input) => input.addEventListener('change', (event) => {
+      if (!event.target.checked) return;
+      state.edit.aspect = event.target.value;
+      refreshEditor();
+    }));
+    $$('input[name="edit-speed"]').forEach((input) => input.addEventListener('change', (event) => {
+      if (!event.target.checked) return;
+      state.edit.speed = Number(event.target.value) || 1;
+      refreshEditor();
+    }));
+    $$('input[name="edit-look"]').forEach((input) => input.addEventListener('change', (event) => {
+      if (!event.target.checked) return;
+      state.edit.look = event.target.value;
+      refreshEditor();
+    }));
+    $('#edit-keep-audio').addEventListener('change', (event) => {
+      state.edit.muted = !event.target.checked;
+      refreshEditor();
+    });
+    $('#edit-play').addEventListener('click', toggleEditPlayback);
+    $('#edit-set-in').addEventListener('click', () => setEditBound('start'));
+    $('#edit-set-out').addEventListener('click', () => setEditBound('end'));
+    $('#edit-reset').addEventListener('click', resetEditor);
+    $('#edit-save').addEventListener('click', saveEditedCopy);
+
+    // Keep the editor preview and playhead in step with the video element.
+    video.addEventListener('timeupdate', () => {
+      const edit = state.edit;
+      if (!$('#clip-dialog').open || !IS_TAURI || !edit.duration) return;
+      edit.previewTime = clamp(video.currentTime * 1000, 0, edit.duration);
+      if (edit.playing && video.currentTime >= edit.end / 1000 - 0.01) {
+        pauseEditPlayback();
+        edit.previewTime = edit.end;
+        try { video.currentTime = edit.end / 1000; } catch (_) { /* ignore */ }
+      }
+      refreshTimelineUi();
+    });
+    video.addEventListener('play', () => {
+      const edit = state.edit;
+      if (!edit.duration) return;
+      try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
+      video.muted = !!edit.muted;
+      if (!edit.playing) { edit.playing = true; updatePlayButton(); }
+    });
+    video.addEventListener('pause', () => {
+      if (state.edit.playing) { state.edit.playing = false; updatePlayButton(); }
+    });
+    video.addEventListener('ended', () => {
+      if (state.edit.playing) { state.edit.playing = false; updatePlayButton(); }
+    });
+    window.addEventListener('resize', () => { if ($('#clip-dialog').open) fitPreviewFrame(); });
 
     // Confirm dialog
     $('#confirm-ok').addEventListener('click', () => settleConfirm(true));

@@ -23,9 +23,11 @@ Glint is a small Windows tray app that keeps a rolling replay buffer of your dis
 
 It was built for people who tried OBS, ShadowPlay, Medal, Outplayed, ReLive, or Game Bar and got tired of buffers that quietly stopped, background apps that ate resources, constant uploads, or setup that took longer than the game.
 
-> Screenshots below show the interface with sample data from the built-in UI preview. Real libraries show your clips.
+> Screenshots below show the interface with sample data. Real libraries show your clips.
 
 ![Glint Studio showing a live buffer](docs/screenshots/studio.png)
+
+![Glint clip editor with a 9:16 frame, 1.5× speed, and Vivid look](docs/screenshots/editor.png)
 
 ## Why Glint
 
@@ -52,7 +54,7 @@ It was built for people who tried OBS, ShadowPlay, Medal, Outplayed, ReLive, or 
 Every release publishes `SHA256SUMS.txt`. Glint verifies the installer against that file before running an in-app update. You can also check a download yourself:
 
 ```powershell
-Get-FileHash .\Glint_1.0.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Glint_1.1.0_x64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -82,7 +84,7 @@ Changing the hotkey, clip length, display, encoder, audio, or save folder is don
 - All clips in the current clips folder, newest first, with thumbnails, length, size, and pin badge.
 - Search across name, date, resolution, and type; sort by newest, oldest, largest, or longest.
 - Storage meter against your cap, plus free disk space.
-- Clip viewer with playback; file details; **Show in folder**, **Copy path**, **Pin**, **Rename**, **Delete**, and **Trim a copy** with start/end sliders. The original stays untouched when you trim.
+- Clip viewer with playback, file details, and a built-in editor. Scrub the timeline, set start and end points with buttons, sliders, or the `I` and `O` keys, and preview the selection. Then choose a frame (`Original`, `16:9`, `1:1`, `9:16`, or `4:5` center crop), a speed (`0.5×`, `1×`, `1.5×`, or `2×`), a look (`Original`, `Vivid`, `Warm`, `Cool`, or `Mono`), and keep or mute sound. **Save edited copy** writes a new `Glint_<date>_<time>_edit.mp4` (H.264 CRF 20 with AAC 192 kbps, or silent when muted) and never changes the original clip. **Reset** returns every choice to the full clip. The viewer also has **Show folder**, **Copy path**, **Pin**, **Rename**, and **Delete**.
 - Pin clips to protect them from the storage cap. If the cap is on, Glint removes the oldest unpinned clips first.
 
 ### Settings
@@ -200,7 +202,7 @@ npm run ui         # serves the UI with sample data at http://127.0.0.1:4173 (no
 npx --yes impeccable@latest detect ui/   # design anti-pattern check
 ```
 
-The browser preview (`npm run ui`) loads `ui/mock.js` with a demo library, demo status, simulated saving, trimming, and update install. It never loads in the Windows app. Use it for fast visual work; use `npm run dev` or the built app to test real capture and audio.
+The browser preview (`npm run ui`) loads `ui/mock.js` with a demo library, demo status, simulated saving, editing, and update install. It never loads in the Windows app. Use it for fast visual work; use `npm run dev` or the built app to test real capture and audio.
 
 Checks used by CI:
 
@@ -223,7 +225,7 @@ glint/
 ├─ src-tauri/
 │  ├─ src/engine.rs           FFmpeg candidate chain, ring buffer, supervisor, save pipeline
 │  ├─ src/audio.rs            WASAPI loopback + microphone capture and PCM mixer
-│  ├─ src/clips.rs            Finalize, probe, thumbnails, library, trim, rename, storage cleanup
+│  ├─ src/clips.rs            Finalize, probe, thumbnails, library, clip editor export, rename, storage cleanup
 │  ├─ src/updates.rs          GitHub Releases channels, checksum verify, update staging cleanup, installer helper
 │  ├─ src/commands.rs         Tauri commands and bootstrap/diagnostics payloads
 │  ├─ src/lib.rs              Tray, hotkeys, startup, single instance, window lifecycle
@@ -241,7 +243,7 @@ glint/
 
 ## Limits and good-to-know behaviour
 
-- **One display, one audio mix.** Glint records the selected display and mixes desktop audio (selected playback device) with an optional microphone into one stereo AAC track. Separate game/mic tracks, per-app audio, scenes, overlays, and a video editor are out of scope for v1.0.
+- **One display, one audio mix.** Glint records the selected display and mixes desktop audio (selected playback device) with an optional microphone into one stereo AAC track. The built-in editor makes single-clip edits (range, frame crop, speed, look, mute) to a new copy. Multi-track editing, separate game/mic tracks, per-app audio, scenes, and overlays are out of scope.
 - **Hotkey clipping, not automatic highlights.** Glint does not inject into games or detect kills/wins. That keeps it away from anti-cheat hooks and game-specific maintenance. Desktop Duplication captures borderless and most fullscreen games; games in exclusive fullscreen that block desktop capture, and DRM-protected content, can prevent capture, just like other desktop-capture tools.
 - **Resolution and HDR.** Scale-to-fit and hardware scaling options are tried automatically for hardware encoders. HDR displays are captured through the desktop image path, which may tone-map; the software path downloads frames and is heavier. Check clips on your own HDR setup.
 - **Hardware coverage.** NVENC on NVIDIA RTX was exercised during development. AMD AMF, Intel Quick Sync, AV1, and multi-monitor mixes use the same candidate chain but need confirmation on each vendor's hardware.
