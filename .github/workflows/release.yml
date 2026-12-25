@@ -30,9 +30,10 @@ jobs:
             $full = Join-Path (Get-Location) $path
             $text = Get-Content $full -Raw
             $rx = [System.Text.RegularExpressions.Regex]::new($pattern)
+            if (-not $rx.IsMatch($text)) { throw "No version field found in $path." }
             $next = $rx.Replace($text, '${1}' + $version + '${2}', 1)
-            if ($next -eq $text) { throw "No version field found in $path." }
-            [System.IO.File]::WriteAllText($full, $next)
+            # A release whose version already matches the files needs no rewrite.
+            if ($next -ne $text) { [System.IO.File]::WriteAllText($full, $next) }
           }
           Update-Version "src-tauri/tauri.conf.json" '("version"\s*:\s*")[^"]+(")'
           Update-Version "package.json" '("version"\s*:\s*")[^"]+(")'
