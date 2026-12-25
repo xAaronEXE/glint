@@ -61,7 +61,7 @@ jobs:
           $installer = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           Copy-Item $installer.FullName "Glint_${version}_x64-setup.exe"
           $hash = (Get-FileHash "Glint_${version}_x64-setup.exe" -Algorithm SHA256).Hash.ToLower()
-          "$hash  Glint_${version}_x64-setup.exe" | Set-Content "SHA256SUMS.txt" -Encoding ascii
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "SHA256SUMS.txt"), "$hash  Glint_${version}_x64-setup.exe`n", [System.Text.Encoding]::ASCII)
           $prerelease = $version.Contains("-")
           @"
           ## Glint $version
