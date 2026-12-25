@@ -2,6 +2,19 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
+## [1.2.0] — 2026-12-25
+
+Stable release that adds timeline handles and clip audio controls to the editor.
+
+### Clip editor
+
+- Draggable start and end handles on the timeline. Drag a handle to move the start or end; the selected range and the preview follow it. Arrow keys move a focused handle by 0.1 s (Shift: 1 s), and Home and End jump to the limits.
+- New **Volume** slider for the clip audio, from 0% to 200%. 100% keeps the original level.
+- New **Left** and **Right** channel sliders, from 0% to 200% each. Each side of a stereo clip can be set on its own, for example to lower one side or make one side silent. Mono and surround clips are converted to stereo first, then both trims apply.
+- The preview plays the Volume, Left, and Right settings through Web Audio, so channel changes are audible before saving. The Sound switch still mutes the whole copy. With 0% volume or 0% on both channels, the copy saves without an audio track.
+- The summary line lists volume and channel changes, and **Reset** returns volume and both channels to 100%.
+- `edit_clip` now accepts `volume`, `left`, and `right` gains from 0.0 to 2.0 (default 1.0). The other options are unchanged.
+
 ## [1.1.0] — 2026-12-25
 
 Stable release with the new clip editor, replacing the `v1.1.0-beta.1` pre-release.

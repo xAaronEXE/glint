@@ -104,7 +104,7 @@
       bufferDir: 'C:\\Users\\Demo\\AppData\\Local\\Glint\\buffer',
       logFile: 'C:\\Users\\Demo\\AppData\\Roaming\\Glint\\glint.log',
     };
-    const version = '1.1.0';
+    const version = '1.2.0';
     const repoUrl = 'https://github.com/xAaronEXE/glint';
     const now = Date.now();
 
@@ -130,7 +130,7 @@
     ];
 
     const logs = [
-      '[21:10:02] Glint 1.1.0 started. Engine: FFmpeg 7.1 essentials.',
+      '[21:10:02] Glint 1.2.0 started. Engine: FFmpeg 7.1 essentials.',
       '[21:10:02] Buffer start requested.',
       '[21:10:03] Starting buffer: NVIDIA NVENC · H.264 / Desktop Duplication / 60 fps / 16 Mbps / 120s replay / audio on',
       '[21:10:04] Buffer is live with NVIDIA NVENC and Desktop Duplication. First frames are in the ring.',
@@ -301,7 +301,12 @@
             if (width / height > ratio) width = Math.max(2, Math.round((height * ratio) / 2) * 2);
             else height = Math.max(2, Math.round((width / ratio) / 2) * 2);
           }
-          const audioBytes = o.muted ? 0 : Math.round((24000 * durationMs) / 1000);
+          const gain = (value) => (Number.isFinite(Number(value)) ? Math.min(2, Math.max(0, Number(value))) : 1);
+          const volume = gain(o.volume);
+          const left = gain(o.left);
+          const right = gain(o.right);
+          const silent = !!o.muted || (volume * left <= 0.0001 && volume * right <= 0.0001);
+          const audioBytes = silent ? 0 : Math.round((24000 * durationMs) / 1000);
           const copy = {
             ...clone(clip), id: stem, title: stem, fileName: stem + '.mp4', path: paths.clipsDir + '\\' + stem + '.mp4', createdAt: created,
             durationMs, width, height, sizeBytes: Math.round((cfg.bitrateMbps * 1e6 / 8) * (durationMs / 1000)) + audioBytes, source: 'edit', encoder: 'libx264',
@@ -323,12 +328,12 @@
             };
           }
           return {
-            channel: 'beta', currentVersion: version, latestVersion: '1.2.0-beta.1', available: true, status: 'available',
-            title: 'Glint 1.2.0-beta.1', publishedAt: new Date().toISOString(), htmlUrl: 'https://github.com/xAaronEXE/glint/releases/tag/v1.2.0-beta.1',
+            channel: 'beta', currentVersion: version, latestVersion: '1.3.0-beta.1', available: true, status: 'available',
+            title: 'Glint 1.3.0-beta.1', publishedAt: new Date().toISOString(), htmlUrl: 'https://github.com/xAaronEXE/glint/releases/tag/v1.3.0-beta.1',
             notes: "## What's new\n\n- Preview: the next set of Glint editor improvements.\n- Improved: timeline scrubbing and faster preview seeking.\n\nBeta builds may change before the next stable release. Every installer is published with a SHA-256 checksum.",
-            assetName: 'Glint_1.2.0-beta.1_x64-setup.exe',
-            assetUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.2.0-beta.1/Glint_1.2.0-beta.1_x64-setup.exe',
-            assetSize: 52400000, checksumUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.2.0-beta.1/SHA256SUMS.txt',
+            assetName: 'Glint_1.3.0-beta.1_x64-setup.exe',
+            assetUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.3.0-beta.1/Glint_1.3.0-beta.1_x64-setup.exe',
+            assetSize: 52400000, checksumUrl: 'https://github.com/xAaronEXE/glint/releases/download/v1.3.0-beta.1/SHA256SUMS.txt',
             preview: true,
           };
         }

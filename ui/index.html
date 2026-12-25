@@ -120,7 +120,7 @@
             <span><small>Replayed</small><strong id="engine-card-replay">0:00</strong></span>
           </span>
         </button>
-        <p class="sidebar-version" id="sidebar-version">v1.1.0 · MIT</p>
+        <p class="sidebar-version" id="sidebar-version">v1.2.0 · MIT</p>
       </aside>
 
       <main class="content" id="content" tabindex="-1">
@@ -839,7 +839,7 @@
                 <img src="assets/logo.svg" alt="" width="44" height="44">
                 <div>
                   <span class="update-current-label">Installed version</span>
-                  <strong class="update-current-version" id="update-current">v1.1.0</strong>
+                  <strong class="update-current-version" id="update-current">v1.2.0</strong>
                 </div>
                 <span class="update-badge" id="update-badge" data-state="idle">Not checked</span>
               </div>
@@ -909,7 +909,7 @@
           <div class="clip-player" id="clip-player">
             <div class="video-area" id="video-area">
               <div class="video-frame" id="video-frame">
-                <video id="clip-video" controls playsinline preload="metadata"></video>
+                <video id="clip-video" controls playsinline preload="metadata" crossorigin="anonymous"></video>
               </div>
               <div class="player-fallback" id="player-fallback" hidden>
                 <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
@@ -918,12 +918,14 @@
               </div>
             </div>
             <div class="editor-timeline" aria-label="Clip range and playhead">
-              <div class="timeline-track" id="timeline-track" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" aria-valuemax="30000" aria-valuenow="0">
-                <div class="timeline-tick" aria-hidden="true"></div>
-                <div class="timeline-band" id="timeline-band"></div>
-                <div class="timeline-in" id="timeline-in"></div>
-                <div class="timeline-out" id="timeline-out"></div>
-                <div class="timeline-playhead" id="timeline-playhead"></div>
+              <div class="timeline-rail">
+                <div class="timeline-track" id="timeline-track" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" aria-valuemax="30000" aria-valuenow="0">
+                  <div class="timeline-tick" aria-hidden="true"></div>
+                  <div class="timeline-band" id="timeline-band"></div>
+                  <div class="timeline-playhead" id="timeline-playhead"></div>
+                </div>
+                <div class="timeline-handle timeline-in" id="timeline-in" role="slider" tabindex="0" aria-label="Selection start" aria-valuemin="0" aria-valuemax="30000" aria-valuenow="0" title="Drag to set the start"></div>
+                <div class="timeline-handle timeline-out" id="timeline-out" role="slider" tabindex="0" aria-label="Selection end" aria-valuemin="0" aria-valuemax="30000" aria-valuenow="30000" title="Drag to set the end"></div>
               </div>
               <div class="timeline-top">
                 <div class="timeline-transport">
@@ -946,7 +948,7 @@
                 <input class="range" id="trim-end" type="range" min="0" max="30000" step="100" value="30000">
                 <output id="trim-end-label" for="trim-end">0:30.0</output>
               </div>
-              <p class="timeline-hint">Click or drag the bar to find a moment. Press I and O to set the start and end.</p>
+              <p class="timeline-hint">Drag the start and end handles on the bar, or click the bar to move the playhead. Press I and O to set the start and end.</p>
             </div>
           </div>
         </div>
@@ -1034,6 +1036,25 @@
                 <input type="checkbox" id="edit-keep-audio" checked aria-labelledby="edit-sound-label">
                 <span class="switch-track"><span class="switch-thumb"></span></span>
               </label>
+            </div>
+            <div class="edit-audio" id="edit-audio" role="group" aria-label="Clip audio levels">
+              <div class="audio-row">
+                <label for="edit-volume">Volume</label>
+                <input class="range" id="edit-volume" type="range" min="0" max="200" step="5" value="100">
+                <output id="edit-volume-label" for="edit-volume">100%</output>
+              </div>
+              <div class="audio-pair">
+                <div class="audio-row audio-row-half">
+                  <label for="edit-left">Left</label>
+                  <input class="range" id="edit-left" type="range" min="0" max="200" step="5" value="100">
+                  <output id="edit-left-label" for="edit-left">100%</output>
+                </div>
+                <div class="audio-row audio-row-half">
+                  <label for="edit-right">Right</label>
+                  <input class="range" id="edit-right" type="range" min="0" max="200" step="5" value="100">
+                  <output id="edit-right-label" for="edit-right">100%</output>
+                </div>
+              </div>
             </div>
             <p class="edit-summary" id="edit-summary">New copy: full clip</p>
             <div class="edit-save-bar">

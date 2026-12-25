@@ -27,7 +27,7 @@ It was built for people who tried OBS, ShadowPlay, Medal, Outplayed, ReLive, or 
 
 ![Glint Studio showing a live buffer](docs/screenshots/studio.png)
 
-![Glint clip editor with a 9:16 frame, 1.5× speed, and Vivid look](docs/screenshots/editor.png)
+![Glint clip editor with a 9:16 frame, 1.5× speed, Warm look, 80% volume, and channel trims](docs/screenshots/editor.png)
 
 ## Why Glint
 
@@ -54,7 +54,7 @@ It was built for people who tried OBS, ShadowPlay, Medal, Outplayed, ReLive, or 
 Every release publishes `SHA256SUMS.txt`. Glint verifies the installer against that file before running an in-app update. You can also check a download yourself:
 
 ```powershell
-Get-FileHash .\Glint_1.1.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Glint_1.2.0_x64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -84,7 +84,7 @@ Changing the hotkey, clip length, display, encoder, audio, or save folder is don
 - All clips in the current clips folder, newest first, with thumbnails, length, size, and pin badge.
 - Search across name, date, resolution, and type; sort by newest, oldest, largest, or longest.
 - Storage meter against your cap, plus free disk space.
-- Clip viewer with playback, file details, and a built-in editor. Scrub the timeline, set start and end points with buttons, sliders, or the `I` and `O` keys, and preview the selection. Then choose a frame (`Original`, `16:9`, `1:1`, `9:16`, or `4:5` center crop), a speed (`0.5×`, `1×`, `1.5×`, or `2×`), a look (`Original`, `Vivid`, `Warm`, `Cool`, or `Mono`), and keep or mute sound. **Save edited copy** writes a new `Glint_<date>_<time>_edit.mp4` (H.264 CRF 20 with AAC 192 kbps, or silent when muted) and never changes the original clip. **Reset** returns every choice to the full clip. The viewer also has **Show folder**, **Copy path**, **Pin**, **Rename**, and **Delete**.
+- Clip viewer with playback, file details, and a built-in editor. Drag the start and end handles on the timeline, click the bar to move the playhead, use the Start and End sliders, the buttons, or the `I` and `O` keys, and preview the selection. Then choose a frame (`Original`, `16:9`, `1:1`, `9:16`, or `4:5` center crop), a speed (`0.5×`, `1×`, `1.5×`, or `2×`), a look (`Original`, `Vivid`, `Warm`, `Cool`, or `Mono`), and the clip audio: keep or mute sound, set **Volume** from 0% to 200%, and trim the **Left** and **Right** channels from 0% to 200% each. The preview plays the volume and channel settings through Web Audio before you save. **Save edited copy** writes a new `Glint_<date>_<time>_edit.mp4` (H.264 CRF 20 with AAC 192 kbps, or no audio when muted or set to 0%) and never changes the original clip. **Reset** returns every choice to the full clip at 100% volume. The viewer also has **Show folder**, **Copy path**, **Pin**, **Rename**, and **Delete**.
 - Pin clips to protect them from the storage cap. If the cap is on, Glint removes the oldest unpinned clips first.
 
 ### Settings
@@ -243,7 +243,7 @@ glint/
 
 ## Limits and good-to-know behaviour
 
-- **One display, one audio mix.** Glint records the selected display and mixes desktop audio (selected playback device) with an optional microphone into one stereo AAC track. The built-in editor makes single-clip edits (range, frame crop, speed, look, mute) to a new copy. Multi-track editing, separate game/mic tracks, per-app audio, scenes, and overlays are out of scope.
+- **One display, one audio mix.** Glint records the selected display and mixes desktop audio (selected playback device) with an optional microphone into one stereo AAC track. The built-in editor makes single-clip edits (range, frame crop, speed, look, mute, volume, and left/right channel levels) to a new copy. Multi-track editing, separate game/mic tracks, per-app audio, scenes, and overlays are out of scope.
 - **Hotkey clipping, not automatic highlights.** Glint does not inject into games or detect kills/wins. That keeps it away from anti-cheat hooks and game-specific maintenance. Desktop Duplication captures borderless and most fullscreen games; games in exclusive fullscreen that block desktop capture, and DRM-protected content, can prevent capture, just like other desktop-capture tools.
 - **Resolution and HDR.** Scale-to-fit and hardware scaling options are tried automatically for hardware encoders. HDR displays are captured through the desktop image path, which may tone-map; the software path downloads frames and is heavier. Check clips on your own HDR setup.
 - **Hardware coverage.** NVENC on NVIDIA RTX was exercised during development. AMD AMF, Intel Quick Sync, AV1, and multi-monitor mixes use the same candidate chain but need confirmation on each vendor's hardware.

@@ -69,6 +69,8 @@ pub struct MediaProbe {
     pub fps: f64,
     pub codec: String,
     pub has_audio: bool,
+    /// Channel layout from the FFmpeg stream line (for example "stereo" or "5.1").
+    pub audio_layout: String,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -80,6 +82,11 @@ pub struct EditOptions {
     pub speed: f64,
     pub muted: bool,
     pub look: String,
+    /// Master gain from 0.0 to 2.0 (0% to 200%).
+    pub volume: f64,
+    /// Left and right channel trims from 0.0 to 2.0 (0% to 200%).
+    pub left: f64,
+    pub right: f64,
 }
 
 impl Default for EditOptions {
@@ -91,6 +98,9 @@ impl Default for EditOptions {
             speed: 1.0,
             muted: false,
             look: "original".into(),
+            volume: 1.0,
+            left: 1.0,
+            right: 1.0,
         }
     }
 }
@@ -184,6 +194,13 @@ pub fn probe_media(ffmpeg: &str, file: &Path) -> Result<MediaProbe, String> {
         }
         if !probe.has_audio && trimmed.starts_with("Stream") && trimmed.contains("Audio:") {
             probe.has_audio = true;
+            let after = trimmed.split("Audio:").nth(1).unwrap_or("");
+            let fields: Vec<&str> = after.split(',').map(|part| part.trim()).collect();
+            if let Some(rate) = fields.iter().position(|part| part.ends_with("Hz")) {
+                if let Some(layout) = fields.get(rate + 1) {
+                    probe.audio_layout = layout.to_string();
+                }
+            }
         }
         if probe.width == 0 && trimmed.starts_with("Stream") && trimmed.contains("Video:") {
             let after = trimmed.split("Video:").nth(1).unwrap_or("").trim();
@@ -486,6 +503,87 @@ fn look_filter(look: &str) -> Option<&'static str> {
         "cool" => Some("colorchannelmixer=rr=0.94:gg=1:bb=1.08"),
         "mono" => Some("hue=s=0,eq=contrast=1.05"),
         _ => None,
+    }
+}
+
+/// Keeps edit gains inside 0% to 200%. Missing or odd values fall back to 100%.
+fn gain_value(value: f64, default: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 2.0)
+    } else {
+        default
+    }
+}
+
+/// Stereo fold-down terms for one side: `(weight, input channel index)`.
+type MixTerms = &'static [(f64, u32)];
+
+/// Fold-down weights that match FFmpeg's normalized stereo downmix: front
+/// channels at 1.0, center and surround at 0.7071, scaled so each side adds up
+/// to 1. Known layouts use fixed channel indices, so the downmix happens inside
+/// the pan filter and never clips.
+fn mix_terms(layout: &str) -> Option<(MixTerms, MixTerms)> {
+    match layout.trim().to_ascii_lowercase().as_str() {
+        "mono" | "1 channels" => Some((&[(1.0, 0)], &[(1.0, 0)])),
+        "stereo" | "2 channels" | "downmix" => Some((&[(1.0, 0)], &[(1.0, 1)])),
+        "5.1" | "5.1(side)" => Some((
+            &[(0.41421, 0), (0.29289, 2), (0.29289, 4)],
+            &[(0.41421, 1), (0.29289, 2), (0.29289, 5)],
+        )),
+        "5.0" | "5.0(side)" => Some((
+            &[(0.41421, 0), (0.29289, 2), (0.29289, 3)],
+            &[(0.41421, 1), (0.29289, 2), (0.29289, 4)],
+        )),
+        "quad" | "quad(side)" => Some((
+            &[(0.58579, 0), (0.41421, 2)],
+            &[(0.58579, 1), (0.41421, 3)],
+        )),
+        "7.1" => Some((
+            &[(0.32038, 0), (0.22654, 2), (0.22654, 4), (0.22654, 6)],
+            &[(0.32038, 1), (0.22654, 2), (0.22654, 5), (0.22654, 7)],
+        )),
+        _ => None,
+    }
+}
+
+fn pan_side(gain: f64, terms: MixTerms) -> String {
+    terms
+        .iter()
+        .map(|(weight, channel)| format!("{:.5}*c{}", weight * gain, channel))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Applies the left and right gains with a stereo `pan`. Known layouts fold down
+/// to stereo with fixed weights; other layouts let FFmpeg mix to stereo first.
+fn gain_filter(layout: &str, gain_left: f64, gain_right: f64) -> String {
+    match mix_terms(layout) {
+        Some((left, right)) => format!(
+            "pan=stereo|c0={}|c1={}",
+            pan_side(gain_left, left),
+            pan_side(gain_right, right)
+        ),
+        None => format!(
+            "aformat=channel_layouts=stereo,pan=stereo|c0={gain_left:.4}*c0|c1={gain_right:.4}*c1"
+        ),
+    }
+}
+
+/// Builds the audio filter chain for an edited copy. Channel gains apply to
+/// stereo, mono, and common surround layouts through `gain_filter`. The preview
+/// uses the same gains through Web Audio in `ui/app.js`.
+fn audio_filters(speed: f64, layout: &str, gain_left: f64, gain_right: f64) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if (gain_left - 1.0).abs() > 0.0005 || (gain_right - 1.0).abs() > 0.0005 {
+        parts.push(gain_filter(layout, gain_left, gain_right));
+    }
+    if (speed - 1.0).abs() > 0.001 {
+        parts.push(format!("atempo={speed:.3}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
     }
 }
 
@@ -867,8 +965,8 @@ pub fn rename_clip(shared: &Arc<Shared>, id: &str, new_name: &str) -> Result<Lib
 }
 
 /// Makes an edited copy of a clip: trims the range, crops to an aspect ratio,
-/// changes speed, applies a color look, and can mute the audio. The source
-/// clip is never changed.
+/// changes speed, applies a color look, and can mute the audio or change the
+/// clip volume and the left and right channels. The source clip is never changed.
 pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Result<Clip, String> {
     if !shared.tools.found {
         return Err("The FFmpeg engine is missing, so editing is unavailable.".into());
@@ -913,7 +1011,12 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
     } else {
         "original"
     };
-    let keep_audio = probe.has_audio && !options.muted;
+    let volume = gain_value(options.volume, 1.0);
+    let gain_left = gain_value(options.left, 1.0) * volume;
+    let gain_right = gain_value(options.right, 1.0) * volume;
+    // Zero on both channels makes the copy silent, just like the mute switch.
+    let any_gain = gain_left > 0.0001 || gain_right > 0.0001;
+    let keep_audio = probe.has_audio && !options.muted && any_gain;
 
     let mut filters: Vec<String> = Vec::new();
     if let Some(crop) = crop_for_aspect(aspect, width, height) {
@@ -925,6 +1028,11 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
     if (speed - 1.0).abs() > 0.001 {
         filters.push(format!("setpts={:.6}*PTS", 1.0 / speed));
     }
+    let sound_filter = if keep_audio {
+        audio_filters(speed, &probe.audio_layout, gain_left, gain_right)
+    } else {
+        None
+    };
 
     let start_s = start_ms as f64 / 1000.0;
     let range_s = (end_ms - start_ms) as f64 / 1000.0;
@@ -952,8 +1060,8 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
         command.args(["-vf", &filters.join(",")]);
     }
     command.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]);
-    if keep_audio && (speed - 1.0).abs() > 0.001 {
-        command.args(["-af", &format!("atempo={speed:.3}")]);
+    if let Some(filter) = sound_filter.as_deref() {
+        command.args(["-af", filter]);
     }
     if keep_audio {
         command.args(["-c:a", "aac", "-b:a", "192k"]);

@@ -44,7 +44,7 @@
     hotkeyTarget: null, hotkeyHintTimer: 0, savingCount: 0, saveBusy: false, lastClipFailureAt: 0,
     updateUi: { checking: false, error: null, progress: null, installing: false },
     lastUpdateCheckAt: 0, notifiedUpdateVersion: '', updateRequest: 0, updateChannelBusy: false,
-    edit: { clipId: null, start: 0, end: 0, duration: 0, busy: false, aspect: 'original', speed: 1, muted: false, look: 'original', previewTime: 0, playing: false, timer: 0, width: 0, height: 0 },
+    edit: { clipId: null, start: 0, end: 0, duration: 0, busy: false, aspect: 'original', speed: 1, muted: false, look: 'original', volume: 1, left: 1, right: 1, previewTime: 0, playing: false, timer: 0, width: 0, height: 0 },
     renameClipId: null, renameBusy: false,
     confirmResolver: null, diagnostics: null, diagnosticsLoadedFor: 0,
     statusInFlight: false, diskInFlight: false, booted: false,
@@ -1179,6 +1179,7 @@
     state.edit = {
       clipId: clip.id, start: 0, end: duration, duration, busy: false,
       aspect: 'original', speed: 1, muted: false, look: 'original',
+      volume: 1, left: 1, right: 1,
       previewTime: 0, playing: false, timer: 0,
       width: Number(clip.width) || 0, height: Number(clip.height) || 0,
     };
@@ -1215,6 +1216,85 @@
   };
   const EDIT_LOOK_LABELS = { original: 'Original', vivid: 'Vivid', warm: 'Warm', cool: 'Cool', mono: 'Mono' };
   const EDIT_ASPECT_RATIOS = { '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '4:5': 4 / 5 };
+  const EDIT_MIN_RANGE_MS = 500;
+  const editorAudio = { ctx: null, gainL: null, gainR: null, failed: false };
+
+  // Output gains for the preview. These match the pan filter in clips.rs.
+  function editorGains() {
+    const edit = state.edit;
+    const master = clamp(Number(edit.volume) || 0, 0, 2);
+    return [
+      master * clamp(Number(edit.left) || 0, 0, 2),
+      master * clamp(Number(edit.right) || 0, 0, 2),
+    ];
+  }
+
+  // Routes the preview through Web Audio so the left and right trims are audible.
+  // Built on play (a user click), which lets the audio context run.
+  function ensureEditorAudio() {
+    if (editorAudio.ctx || editorAudio.failed || !IS_TAURI) return editorAudio.ctx;
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) { editorAudio.failed = true; return null; }
+    try {
+      const video = $('#clip-video');
+      const ctx = new AudioCtor();
+      const source = ctx.createMediaElementSource(video);
+      const splitter = ctx.createChannelSplitter(2);
+      const gainL = ctx.createGain();
+      const gainR = ctx.createGain();
+      const merger = ctx.createChannelMerger(2);
+      source.connect(splitter);
+      splitter.connect(gainL, 0, 0);
+      splitter.connect(gainR, 1, 0);
+      gainL.connect(merger, 0, 0);
+      gainR.connect(merger, 0, 1);
+      merger.connect(ctx.destination);
+      editorAudio.ctx = ctx;
+      editorAudio.gainL = gainL;
+      editorAudio.gainR = gainR;
+    } catch (_) {
+      editorAudio.failed = true;
+    }
+    return editorAudio.ctx;
+  }
+
+  function applyEditorAudio() {
+    const video = $('#clip-video');
+    if (!video) return;
+    const edit = state.edit;
+    video.muted = !!edit.muted;
+    if (editorAudio.ctx) {
+      const [gainLeft, gainRight] = editorGains();
+      editorAudio.gainL.gain.value = edit.muted ? 0 : gainLeft;
+      editorAudio.gainR.gain.value = edit.muted ? 0 : gainRight;
+      try { video.volume = 1; } catch (_) { /* ignore */ }
+      return;
+    }
+    // Plain element audio: volume previews up to 100%. Channel trims apply on save.
+    try { video.volume = clamp(Number(edit.volume) || 0, 0, 1); } catch (_) { /* ignore */ }
+  }
+
+  function resumeEditorAudio() {
+    if (!IS_TAURI) return;
+    const ctx = ensureEditorAudio();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      try {
+        const pending = ctx.resume();
+        if (pending && pending.catch) pending.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+    applyEditorAudio();
+  }
+
+  function suspendEditorAudio() {
+    const ctx = editorAudio.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    try {
+      const pending = ctx.suspend();
+      if (pending && pending.catch) pending.catch(() => {});
+    } catch (_) { /* ignore */ }
+  }
 
   function speedLabel(speed) {
     return `${Number(speed) || 1}×`;
@@ -1248,7 +1328,7 @@
     const video = $('#clip-video');
     if (!video) return;
     video.style.filter = EDIT_LOOK_CSS[edit.look] || 'none';
-    video.muted = !!edit.muted;
+    applyEditorAudio();
     try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
     fitPreviewFrame();
   }
@@ -1298,8 +1378,16 @@
     setText($('#trim-end-label'), formatTrimTime(end));
     $('#timeline-band').style.left = `${pct(start)}%`;
     $('#timeline-band').style.width = `${Math.max(0, pct(end) - pct(start))}%`;
-    $('#timeline-in').style.left = `${pct(start)}%`;
-    $('#timeline-out').style.left = `${pct(end)}%`;
+    for (const [selector, value, label] of [['#timeline-in', start, 'Selection start'], ['#timeline-out', end, 'Selection end']]) {
+      const handle = $(selector);
+      handle.style.left = `${pct(value)}%`;
+      handle.setAttribute('aria-label', label);
+      handle.setAttribute('aria-valuemin', '0');
+      handle.setAttribute('aria-valuemax', String(Math.round(duration)));
+      handle.setAttribute('aria-valuenow', String(Math.round(value)));
+      handle.setAttribute('aria-valuetext', formatTrimTime(value));
+      handle.setAttribute('aria-disabled', edit.busy ? 'true' : 'false');
+    }
     refreshTimelineUi();
 
     $$('input[name="edit-aspect"]').forEach((input) => { input.checked = input.value === edit.aspect; input.disabled = edit.busy; });
@@ -1308,14 +1396,41 @@
     const keepAudio = $('#edit-keep-audio');
     keepAudio.checked = !edit.muted;
     keepAudio.disabled = edit.busy;
-    setText($('#edit-sound-hint'), edit.muted ? 'The new copy is silent' : 'Keep the clip audio');
 
-    const validRange = end - start >= 500;
+    const volumePct = Math.round(clamp(Number(edit.volume) || 0, 0, 2) * 100);
+    const leftPct = Math.round(clamp(Number(edit.left) || 0, 0, 2) * 100);
+    const rightPct = Math.round(clamp(Number(edit.right) || 0, 0, 2) * 100);
+    for (const [selector, value] of [['#edit-volume', volumePct], ['#edit-left', leftPct], ['#edit-right', rightPct]]) {
+      const input = $(selector);
+      input.value = String(value);
+      input.style.setProperty('--fill', `${(value / 200) * 100}%`);
+      input.setAttribute('aria-valuetext', `${value}%`);
+      input.disabled = edit.busy || edit.muted;
+    }
+    setText($('#edit-volume-label'), `${volumePct}%`);
+    setText($('#edit-left-label'), `${leftPct}%`);
+    setText($('#edit-right-label'), `${rightPct}%`);
+    $('#edit-audio').classList.toggle('is-off', edit.muted || edit.busy);
+    const silentGain = volumePct === 0 || (leftPct === 0 && rightPct === 0);
+    const channelTrimmed = leftPct !== 100 || rightPct !== 100;
+    let soundHint = 'Keep the clip audio';
+    if (edit.muted) soundHint = 'The new copy is silent';
+    else if (volumePct === 0) soundHint = 'Volume is 0%, so the new copy is silent';
+    else if (silentGain) soundHint = 'Both channels are 0%, so the new copy is silent';
+    else if (volumePct !== 100 || channelTrimmed) soundHint = `Volume ${volumePct}% · L ${leftPct}% · R ${rightPct}%`;
+    setText($('#edit-sound-hint'), soundHint);
+
+    const validRange = end - start >= EDIT_MIN_RANGE_MS;
     const outMs = (end - start) / (Number(edit.speed) || 1);
     const parts = [`${formatTrimTime(start)}–${formatTrimTime(end)}`, `${formatTrimTime(outMs)} at ${speedLabel(edit.speed)}`];
     if (edit.aspect !== 'original') parts.push(`${edit.aspect} frame`);
     if (edit.look !== 'original') parts.push(EDIT_LOOK_LABELS[edit.look] || edit.look);
     if (edit.muted) parts.push('muted');
+    else if (silentGain) parts.push('silent');
+    else {
+      if (volumePct !== 100) parts.push(`volume ${volumePct}%`);
+      if (channelTrimmed) parts.push(`channels L ${leftPct}% R ${rightPct}%`);
+    }
     setText($('#edit-summary'), `New copy: ${parts.join(' · ')}`);
 
     startRange.disabled = edit.busy;
@@ -1380,26 +1495,35 @@
     }
     if (video.currentTime < start || video.currentTime >= end - 0.02) {
       try { video.currentTime = start; } catch (_) { /* ignore */ }
-    }
+          }
     edit.previewTime = clamp(video.currentTime * 1000, edit.start, edit.end);
     try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
-    video.muted = !!edit.muted;
+    resumeEditorAudio();
     edit.playing = true;
     updatePlayButton();
     video.play().catch(() => { edit.playing = false; updatePlayButton(); });
   }
 
+  // Moves the start or end to `rawMs`, keeping at least half a second selected.
+  // Dragging snaps to 10 ms; sliders and keys keep their own steps.
+  function setEditBoundFromTime(edge, rawMs, snap) {
+    const edit = state.edit;
+    if (edit.busy || !edit.duration) return;
+    const time = snap ? Math.round(rawMs / 10) * 10 : Math.round(rawMs);
+    if (edit.playing) pauseEditPlayback();
+    if (edge === 'start') {
+      edit.start = clamp(time, 0, Math.max(0, edit.end - EDIT_MIN_RANGE_MS));
+    } else {
+      edit.end = clamp(time, Math.min(edit.duration, edit.start + EDIT_MIN_RANGE_MS), edit.duration);
+    }
+    refreshEditor();
+    seekEdit(edge === 'start' ? edit.start : edit.end);
+  }
+
   function setEditBound(edge) {
     const edit = state.edit;
     if (edit.busy) return;
-    if (edit.playing) pauseEditPlayback();
-    const time = Math.round(clamp(edit.previewTime, 0, edit.duration));
-    if (edge === 'start') {
-      edit.start = clamp(time, 0, Math.max(0, edit.end - 500));
-    } else {
-      edit.end = clamp(time, Math.min(edit.duration, edit.start + 500), edit.duration);
-    }
-    refreshEditor();
+    setEditBoundFromTime(edge, Math.round(clamp(edit.previewTime, 0, edit.duration)), false);
   }
 
   function resetEditor() {
@@ -1412,6 +1536,9 @@
     edit.speed = 1;
     edit.muted = false;
     edit.look = 'original';
+    edit.volume = 1;
+    edit.left = 1;
+    edit.right = 1;
     edit.previewTime = 0;
     const video = $('#clip-video');
     if (IS_TAURI && video.getAttribute('src')) { try { video.currentTime = 0; } catch (_) { /* ignore */ } }
@@ -1431,6 +1558,7 @@
         options: {
           startMs: Math.round(edit.start), endMs: Math.round(edit.end),
           aspect: edit.aspect, speed: Number(edit.speed), muted: !!edit.muted, look: edit.look,
+          volume: Number(edit.volume), left: Number(edit.left), right: Number(edit.right),
         },
       });
       if (copy && !state.library.some((item) => item.id === copy.id)) { state.library.unshift(copy); renderLibrary(); }
@@ -2140,6 +2268,7 @@
       state.edit.playing = false;
       const video = $('#clip-video');
       try { video.pause(); video.removeAttribute('src'); video.load(); } catch (_) { /* ignore */ }
+      suspendEditorAudio();
       state.selectedClipId = null;
     });
     $('#clip-dialog').addEventListener('click', (event) => { if (event.target === $('#clip-dialog')) closeClipDialog(); });
@@ -2182,6 +2311,59 @@
     const endScrub = () => { scrubbing = false; };
     timelineTrack.addEventListener('pointerup', endScrub);
     timelineTrack.addEventListener('pointercancel', endScrub);
+
+    // Draggable start and end handles on the timeline.
+    const boundTimeAt = (event) => {
+      const rect = timelineTrack.getBoundingClientRect();
+      const ratio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      return ratio * state.edit.duration;
+    };
+    let boundDrag = null;
+    const endBoundDrag = (event) => {
+      if (!boundDrag || (event && event.pointerId !== boundDrag.pointerId)) return;
+      boundDrag.el.classList.remove('is-dragging');
+      boundDrag = null;
+    };
+    const handleBoundKey = (edge, event) => {
+      const edit = state.edit;
+      if (!edit.duration || edit.busy) return;
+      const step = event.shiftKey ? 1000 : 100;
+      const current = edge === 'start' ? edit.start : edit.end;
+      let next;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next = current - step;
+      else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next = current + step;
+      else if (event.key === 'Home') next = edge === 'start' ? 0 : edit.start + EDIT_MIN_RANGE_MS;
+      else if (event.key === 'End') next = edge === 'start' ? edit.end - EDIT_MIN_RANGE_MS : edit.duration;
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      setEditBoundFromTime(edge, next, false);
+    };
+    for (const [id, edge] of [['timeline-in', 'start'], ['timeline-out', 'end']]) {
+      const handle = $(`#${id}`);
+      handle.addEventListener('pointerdown', (event) => {
+        const edit = state.edit;
+        if ((event.button !== undefined && event.button !== 0) || edit.busy || !edit.duration) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // Keep the grab point under the pointer so the handle never jumps.
+        const current = edge === 'start' ? edit.start : edit.end;
+        boundDrag = { edge, el: handle, pointerId: event.pointerId, offset: current - boundTimeAt(event) };
+        handle.classList.add('is-dragging');
+        if (edit.playing) pauseEditPlayback();
+        try { handle.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+        try { handle.setPointerCapture(event.pointerId); } catch (_) { /* ignore */ }
+      });
+      handle.addEventListener('pointermove', (event) => {
+        if (!boundDrag || boundDrag.pointerId !== event.pointerId) return;
+        event.preventDefault();
+        setEditBoundFromTime(edge, boundTimeAt(event) + boundDrag.offset, true);
+      });
+      handle.addEventListener('pointerup', endBoundDrag);
+      handle.addEventListener('pointercancel', endBoundDrag);
+      handle.addEventListener('lostpointercapture', endBoundDrag);
+      handle.addEventListener('keydown', (event) => handleBoundKey(edge, event));
+    }
     timelineTrack.addEventListener('keydown', (event) => {
       const edit = state.edit;
       if (!edit.duration || edit.busy) return;
@@ -2196,24 +2378,8 @@
       if (edit.playing) pauseEditPlayback();
       seekEdit(next);
     });
-    $('#trim-start').addEventListener('input', (event) => {
-      const edit = state.edit;
-      let value = Number(event.target.value);
-      if (value > edit.end - 500) value = Math.max(0, edit.end - 500);
-      if (edit.playing) pauseEditPlayback();
-      edit.start = value;
-      refreshEditor();
-      seekEdit(value);
-    });
-    $('#trim-end').addEventListener('input', (event) => {
-      const edit = state.edit;
-      let value = Number(event.target.value);
-      if (value < edit.start + 500) value = Math.min(edit.duration, edit.start + 500);
-      if (edit.playing) pauseEditPlayback();
-      edit.end = value;
-      refreshEditor();
-      seekEdit(value);
-    });
+    $('#trim-start').addEventListener('input', (event) => setEditBoundFromTime('start', Number(event.target.value), false));
+    $('#trim-end').addEventListener('input', (event) => setEditBoundFromTime('end', Number(event.target.value), false));
     $$('input[name="edit-aspect"]').forEach((input) => input.addEventListener('change', (event) => {
       if (!event.target.checked) return;
       state.edit.aspect = event.target.value;
@@ -2233,6 +2399,13 @@
       state.edit.muted = !event.target.checked;
       refreshEditor();
     });
+    for (const [id, key] of [['edit-volume', 'volume'], ['edit-left', 'left'], ['edit-right', 'right']]) {
+      $(`#${id}`).addEventListener('input', (event) => {
+        if (state.edit.busy) return;
+        state.edit[key] = clamp((Number(event.target.value) || 0) / 100, 0, 2);
+        refreshEditor();
+      });
+    }
     $('#edit-play').addEventListener('click', toggleEditPlayback);
     $('#edit-set-in').addEventListener('click', () => setEditBound('start'));
     $('#edit-set-out').addEventListener('click', () => setEditBound('end'));
@@ -2255,7 +2428,7 @@
       const edit = state.edit;
       if (!edit.duration) return;
       try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
-      video.muted = !!edit.muted;
+      resumeEditorAudio();
       if (!edit.playing) { edit.playing = true; updatePlayButton(); }
     });
     video.addEventListener('pause', () => {

@@ -33,7 +33,7 @@ Runs in the Windows system tray on Windows 10/11. The user plays a game or works
 - Native WASAPI loopback for desktop audio and WASAPI capture for a microphone, mixed directly into the encoder through a local pipe. No virtual audio cable.
 - Configurable display, frame rate, resolution, bitrate, codec, encoder, cursor, clip length, replay length, hotkeys, save folder, storage cap, startup behavior, appearance, and update channel.
 - One global save hotkey plus an optional toggle-buffer hotkey. Tray controls for show, save, toggle, and quit.
-- Library: search, sort, preview, clip editor (range, frame crop, speed, look, mute; saves a new copy and keeps the original), pin, rename, reveal in Explorer, copy path, delete. Pinned clips are never auto-deleted.
+- Library: search, sort, preview, clip editor (range with draggable timeline handles, frame crop, speed, look, mute, volume, left/right channel levels; saves a new copy and keeps the original), pin, rename, reveal in Explorer, copy path, delete. Pinned clips are never auto-deleted.
 - Bundled FFmpeg engine in release installers. First-run source builds may use a system FFmpeg on PATH or `GLINT_FFMPEG`.
 - Windows-only. GitHub repository: https://github.com/xAaronEXE/glint. License: MIT (the bundled FFmpeg binary keeps its own license).
 
