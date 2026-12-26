@@ -2,6 +2,32 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
+## [Unreleased]
+
+### Replay buffer
+
+- Fixed saved clips that came out stretched to several times their length, lost their sound, or would not play after the buffer ran for a while. A static display stops the capture from sending new frames, and FFmpeg catches up with a burst of repeated frames. While FFmpeg paused, the audio writer dropped the missed time from its clock. Later ring segments then held audio far behind their video, and the clip export stretched each of them. The audio writer now fills the pause with silence so its clock stays on wall time, and the ring muxer holds that audio until the video catch-up reaches it.
+- A saved clip is now read back before it joins the library. If it comes out the wrong length or frame rate, Glint removes it and reports an error instead of keeping a clip that will not play. A clip without sound is still saved, and the log notes it.
+- Saving no longer fails on a still screen. Glint waits about two seconds for the newest second to close; if the screen has not changed, it saves the newest finished seconds instead of returning an error.
+- The buffer now keeps its last ring while it reconnects or restarts after a settings change. A save made during that time uses the ring that just stopped, so the moment before a hiccup is not lost, and the Save button stays usable for it while the buffer reconnects.
+
+### Clip editor
+
+- Multi-piece editing: **Split** (or the `S` key) cuts the piece under the playhead in two, **Delete piece** removes the selected piece, and the copy joins the pieces that remain. Click a piece on the timeline to select it; its start and end handles and sliders edit only that piece. A clip can hold up to 32 pieces and must keep at least 0.5 s in total.
+- **Add bleep** replaces the sound of the selected piece with a 1 kHz tone in the copy and in the preview (up to 16 bleeps per clip). Bleeps show on the timeline and as removable chips. A muted copy has no bleeps.
+- Per-app audio mixer: clips recorded with **Per-app audio tracks** keep each app that played sound as its own track inside the MP4 (Discord, a browser, a music player, the game, the microphone). The editor lists every track with its own volume slider (0–200%) and mute button. The preview plays the tracks through Web Audio at those levels, and **Save edited copy** mixes the copy from them. The tracks stay in the edited copy, so it can be opened and mixed again. Clips without app tracks keep the master Volume and Left/Right sliders.
+- **Save edited copy** now also sends `segments`, `tracks`, and `bleeps` in the `edit_clip` options. App tracks in the copy go through the same piece cuts, bleeps, and speed change as the mixed audio, so an edited copy has the right length and can be opened and mixed again. New `preview_stems` command returns a WAV preview path for each app track.
+
+### Audio capture
+
+- New **Per-app audio tracks** setting (Audio, on by default). While the buffer runs, Glint uses Windows process loopback to capture each app that plays sound on the selected output device into a 48 kHz stereo track on the same clock as the main mix. Up to six apps are tracked, plus the microphone. Desktop audio stays in the main mix only. The buffer size estimate includes room for the app tracks.
+- Saved clips with app tracks store them as extra AAC streams (128 kbps each) in the clip file. Clips made without app tracks, or with the setting off, are unchanged.
+
+### Library
+
+- Each clip card has a three-dot **More actions** button on hover and focus; right-click on a card works too. The menu has **Edit clip**, **Pin clip** / **Unpin clip**, **Rename…**, **Copy path**, **Show in folder**, and **Delete clip**. Cards also show how many app tracks a clip has.
+- The keyboard moves through the card menu with Up, Down, Home, and End; Escape closes it.
+
 ## [1.2.1] — 2026-12-26
 
 Stable release that makes channel trims level-safe for every audio layout.

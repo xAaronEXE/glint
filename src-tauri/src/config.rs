@@ -22,6 +22,8 @@ pub struct Config {
     pub mic_enabled: bool,
     pub mic_device: String,
     pub mic_gain: f32,
+    /// Record each app's sound on its own track so the editor mixer can change it.
+    pub app_mixer: bool,
     pub save_hotkey: String,
     pub toggle_hotkey: String,
     pub save_folder: String,
@@ -60,6 +62,7 @@ impl Default for Config {
             mic_enabled: false,
             mic_device: String::new(),
             mic_gain: 1.0,
+            app_mixer: true,
             save_hotkey: "F8".into(),
             toggle_hotkey: String::new(),
             save_folder: String::new(),
@@ -172,6 +175,7 @@ impl Config {
             mic_enabled: self.mic_enabled,
             mic_device: self.mic_device.clone(),
             mic_gain: self.mic_gain,
+            app_mixer: self.app_mixer,
         }
     }
 }
@@ -193,6 +197,7 @@ pub struct EngineSignature {
     pub mic_enabled: bool,
     pub mic_device: String,
     pub mic_gain: f32,
+    pub app_mixer: bool,
 }
 
 pub fn read_config(paths: &Paths) -> Config {

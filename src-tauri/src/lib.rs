@@ -172,6 +172,11 @@ pub fn run() {
             let _ = handle
                 .asset_protocol_scope()
                 .allow_directory(&shared.paths.thumbs_dir, true);
+            let preview_dir = shared.paths.cache_dir.join("preview");
+            let _ = std::fs::create_dir_all(&preview_dir);
+            let _ = handle
+                .asset_protocol_scope()
+                .allow_directory(&preview_dir, true);
 
             app.manage(AppState(shared.clone()));
 
@@ -253,6 +258,7 @@ pub fn run() {
             commands::set_pinned,
             commands::rename_clip,
             commands::edit_clip,
+            commands::preview_stems,
             commands::check_update,
             commands::install_update,
             commands::open_repo_url,

@@ -1,5 +1,5 @@
 use crate::audio::{start_audio, AudioOptions};
-use crate::clips::{read_segment_list, spawn_export, Clip};
+use crate::clips::{read_segment_list, spawn_export, Clip, ExportJob};
 use crate::state::{engine_send, EngineStatus, Shared};
 use crate::tools::{hidden_command, DisplayInfo, ToolInfo};
 use std::fs;
@@ -358,6 +358,14 @@ fn build_args(
         a.push("-an".into());
     }
 
+    // A static display stops ddagrab from sending frames, and FFmpeg catches
+    // up later with a burst of duplicated frames. The audio writer fills that
+    // same span, so both streams stay on wall time. Keep the muxer from
+    // force-flushing audio ahead of the video burst: with the default 10 s
+    // limit, a longer stall pushes the stalled audio into one segment and
+    // leaves the segments around it without sound or out of order.
+    a.extend(["-max_interleave_delta", "0"].iter().map(|s| s.to_string()));
+
     a.extend(
         [
             "-f",
@@ -474,9 +482,10 @@ fn clear_runtime_status(st: &mut EngineStatus, cfg: &crate::config::Config) {
     st.audio = "Off".into();
     st.session_id = 0;
     st.engine_pid = None;
+    st.kept_ring = false;
 }
 
-fn stop_running(mut run: Running, shared: &Arc<Shared>) {
+fn stop_running(mut run: Running, shared: &Arc<Shared>, keep_dir: bool) {
     let _ = run.child.kill();
     if let Some(mut audio) = run.audio.take() {
         audio.stop_and_join();
@@ -485,19 +494,26 @@ fn stop_running(mut run: Running, shared: &Arc<Shared>) {
     if let Some(reader) = run.reader.take() {
         let _ = reader.join();
     }
-    if shared.saving.load(Ordering::SeqCst) == 0 {
-        let _ = fs::remove_dir_all(&run.run_dir);
+    if !keep_dir {
+        drop_ring(&run.run_dir, shared);
     }
 }
 
-fn cleanup_old_runs(shared: &Arc<Shared>, keep: &Path) {
+/// Removes a buffer run folder unless a clip export is still reading it.
+fn drop_ring(dir: &Path, shared: &Arc<Shared>) {
+    if shared.saving.load(Ordering::SeqCst) == 0 {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn cleanup_old_runs(shared: &Arc<Shared>, keep: &Path, also_keep: Option<&Path>) {
     if shared.saving.load(Ordering::SeqCst) > 0 {
         return;
     }
     if let Ok(entries) = fs::read_dir(&shared.paths.buffer_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path == keep {
+            if path == keep || Some(path.as_path()) == also_keep {
                 continue;
             }
             if entry.file_name().to_string_lossy().starts_with("run-") {
@@ -510,6 +526,10 @@ fn cleanup_old_runs(shared: &Arc<Shared>, keep: &Path) {
 fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
     let mut desired = false;
     let mut running: Option<Running> = None;
+    // Run folder and segment list of the ring that stopped last. It stays
+    // readable while the buffer reconnects, so a save pressed then still gets
+    // the last footage instead of failing.
+    let mut last_ring: Option<(PathBuf, PathBuf)> = None;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut cand_idx: usize = 0;
     let mut failures: u32 = 0;
@@ -554,7 +574,10 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
             Ok(EngineCommand::Stop) => {
                 desired = false;
                 if let Some(run) = running.take() {
-                    stop_running(run, &shared);
+                    stop_running(run, &shared, false);
+                }
+                if let Some((dir, _)) = last_ring.take() {
+                    drop_ring(&dir, &shared);
                 }
                 available = 0.0;
                 failures = 0;
@@ -570,7 +593,19 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
             Ok(EngineCommand::ApplyConfig) => {
                 if desired {
                     if let Some(run) = running.take() {
-                        stop_running(run, &shared);
+                        // Keep this ring so a save right after the change still
+                        // gets the footage from before it. A ring without
+                        // segments does not replace one that has them.
+                        let kept = (run.run_dir.clone(), run.list_csv.clone());
+                        let had_segments = !read_segment_list(&run.list_csv).is_empty();
+                        stop_running(run, &shared, true);
+                        if had_segments {
+                            if let Some((old, _)) = last_ring.replace(kept) {
+                                drop_ring(&old, &shared);
+                            }
+                        } else {
+                            drop_ring(&kept.0, &shared);
+                        }
                     }
                     failures = 0;
                     cand_idx = 0;
@@ -582,28 +617,42 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                 }
             }
             Ok(EngineCommand::Save { seconds, reply }) => {
-                let live = shared
+                let phase = shared
                     .status
                     .read()
-                    .map(|st| st.phase == "live")
-                    .unwrap_or(false);
-                if let (Some(run), true) = (running.as_ref(), live) {
-                    let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let secs = seconds
-                        .unwrap_or(cfg.clip_seconds)
-                        .clamp(5, 300)
-                        .min(cfg.buffer_seconds.max(cfg.clip_seconds));
+                    .map(|st| st.phase.clone())
+                    .unwrap_or_else(|_| "off".to_string());
+                let live = phase == "live";
+                let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let secs = seconds
+                    .unwrap_or(cfg.clip_seconds)
+                    .clamp(5, 300)
+                    .min(cfg.buffer_seconds.max(cfg.clip_seconds));
+                // While the buffer reconnects, save from the ring that just
+                // stopped so the moment before the hiccup is not lost.
+                let source = if live {
+                    running
+                        .as_ref()
+                        .map(|run| (run.run_dir.clone(), run.list_csv.clone()))
+                } else {
+                    None
+                }
+                .or_else(|| last_ring.clone().filter(|(dir, _)| dir.is_dir()));
+                if let Some((run_dir, list_csv)) = source {
                     spawn_export(
                         shared.clone(),
-                        run.run_dir.clone(),
-                        run.list_csv.clone(),
-                        secs,
-                        cfg.ring_count(),
-                        cfg.fps,
-                        reply,
+                        ExportJob {
+                            run_dir,
+                            list_csv,
+                            requested_secs: secs,
+                            ring_count: cfg.ring_count(),
+                            fps_hint: cfg.fps,
+                            live,
+                            reply,
+                        },
                     );
                 } else {
-                    let message = if running.is_some() {
+                    let message = if phase == "starting" || phase == "recovering" {
                         "The buffer is still getting ready. Try again in a moment."
                     } else {
                         "The buffer is stopped. Start it before saving a clip."
@@ -614,7 +663,10 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
             }
             Ok(EngineCommand::Shutdown(ack)) => {
                 if let Some(run) = running.take() {
-                    stop_running(run, &shared);
+                    stop_running(run, &shared, false);
+                }
+                if let Some((dir, _)) = last_ring.take() {
+                    drop_ring(&dir, &shared);
                 }
                 shared.set_phase("off", "Buffer is stopped.");
                 let _ = ack.send(());
@@ -623,9 +675,21 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if let Some(run) = running.take() {
-                    stop_running(run, &shared);
+                    stop_running(run, &shared, false);
+                }
+                if let Some((dir, _)) = last_ring.take() {
+                    drop_ring(&dir, &shared);
                 }
                 return;
+            }
+        }
+
+        // Tell the UI when a ring is ready to save even while the buffer is not
+        // live (kept through a reconnect or after a failure).
+        {
+            let has_ring = last_ring.as_ref().is_some_and(|(dir, _)| dir.is_dir());
+            if let Ok(mut st) = shared.status.write() {
+                st.kept_ring = has_ring;
             }
         }
 
@@ -691,7 +755,11 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                 }
                 continue;
             }
-            cleanup_old_runs(&shared, &run_dir);
+            cleanup_old_runs(
+                &shared,
+                &run_dir,
+                last_ring.as_ref().map(|(dir, _)| dir.as_path()),
+            );
             let list_csv = run_dir.join("segments.csv");
 
             let args = match build_args(&cfg, &candidate, &displays, &run_dir) {
@@ -755,6 +823,9 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                             None
                         },
                         mic_gain: cfg.mic_gain,
+                        app_mixer: cfg.app_mixer,
+                        keep_seconds: cfg.ring_count(),
+                        run_dir: Some(run_dir.clone()),
                     };
                     let shared_log = shared.clone();
                     start_audio(stdin, options, move |line| shared_log.log(line))
@@ -857,6 +928,13 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                     if !was_live {
                         ever_live = true;
                         failures = 0;
+                        // The new ring is live, so the one kept from the
+                        // previous run is no longer needed.
+                        if shared.saving.load(Ordering::SeqCst) == 0 {
+                            if let Some((old, _)) = last_ring.take() {
+                                let _ = fs::remove_dir_all(old);
+                            }
+                        }
                         shared.log(format!(
                             "Buffer is live with {} and {}. First frames are in the ring.",
                             friendly_encoder(&run.candidate.encoder),
@@ -936,8 +1014,17 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                 .last_line
                 .clone();
             let run_dir = run.run_dir.clone();
+            let list_csv = run.list_csv.clone();
             shared.log(format!("Engine failure: {error}"));
-            stop_running(run, &shared);
+            // Keep a ring that holds segments on disk: a save that comes in
+            // while the buffer reconnects (or after it gave up) still gets
+            // the footage from before the failure.
+            stop_running(run, &shared, true);
+            if read_segment_list(&list_csv).is_empty() {
+                drop_ring(&run_dir, &shared);
+            } else if let Some((old, _)) = last_ring.replace((run_dir, list_csv)) {
+                drop_ring(&old, &shared);
+            }
 
             let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let message = match last_line {
@@ -984,11 +1071,6 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                 );
             } else {
                 shared.set_phase("off", "Buffer is stopped.");
-            }
-
-            // A just-failed run directory is only useful to an export that is still reading it.
-            if shared.saving.load(Ordering::SeqCst) == 0 {
-                let _ = fs::remove_dir_all(run_dir);
             }
         }
     }

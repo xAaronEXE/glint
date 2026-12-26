@@ -32,6 +32,7 @@ pub struct EngineStatus {
     pub audio: String,
     pub session_id: u64,
     pub engine_pid: Option<u32>,
+    pub kept_ring: bool,
     pub app_memory_mb: f64,
     pub engine_memory_mb: f64,
 }
@@ -56,6 +57,7 @@ impl Default for EngineStatus {
             audio: "Off".into(),
             session_id: 0,
             engine_pid: None,
+            kept_ring: false,
             app_memory_mb: 0.0,
             engine_memory_mb: 0.0,
         }

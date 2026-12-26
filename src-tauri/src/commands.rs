@@ -395,6 +395,17 @@ pub async fn edit_clip(
 }
 
 #[tauri::command]
+pub async fn preview_stems(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<clips::PreviewStem>, String> {
+    let shared = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || clips::preview_stems(&shared, &id))
+        .await
+        .map_err(|e| format!("The audio preview task stopped unexpectedly ({e})."))?
+}
+
+#[tauri::command]
 pub async fn check_update(
     state: State<'_, AppState>,
     channel: Option<String>,

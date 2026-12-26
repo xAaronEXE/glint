@@ -41,6 +41,9 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
     <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.7" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><circle cx="6" cy="6.5" r="2.4"/><circle cx="6" cy="17.5" r="2.4"/><path d="M8.2 7.7l11.3 7.6M8.2 16.3L19.5 8.7"/></symbol>
+    <symbol id="i-bleep" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></symbol>
   </svg>
   <svg class="look-filters" aria-hidden="true" focusable="false" width="0" height="0">
     <defs>
@@ -485,6 +488,15 @@
                   </div>
                   <div class="setting-row">
                     <div class="setting-copy">
+                      <label for="set-app-mixer">Per-app audio tracks</label>
+                      <p>Record each app's sound on its own track, like the Windows volume mixer. Clips then open with a mixer in the editor, so you can lower or mute one app (a loud video, music, or a teammate) without touching the rest. Bleeps replace the sound of a whole piece. Uses a little more CPU and disk.</p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch"><input type="checkbox" id="set-app-mixer"><span class="switch-track"><span class="switch-thumb"></span></span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-copy">
                       <label for="set-mic-enabled">Microphone</label>
                       <p>Mix your voice into the clip. Off by default, so Glint never listens unless you ask it to.</p>
                     </div>
@@ -528,7 +540,7 @@
                   <div class="setting-row">
                     <div class="setting-copy">
                       <label for="set-clip-seconds">Clip length</label>
-                      <p>How many seconds a saved clip contains. Glint finishes the current second first, so the clip ends right after you press save.</p>
+                      <p>How many seconds a saved clip contains. Glint finishes the current second first, so the clip ends right after you press save. If the screen is still and no new second finishes, Glint saves the newest finished seconds instead.</p>
                     </div>
                     <div class="setting-control range-control">
                       <input class="range" id="set-clip-seconds" type="range" min="5" max="300" step="5" value="30">
@@ -891,6 +903,19 @@
       </main>
     </div>
 
+    <div class="stem-audios" id="stem-audios" aria-hidden="true"></div>
+
+    <!-- CARD ACTIONS MENU -->
+    <div class="clip-menu" id="clip-menu" role="menu" aria-label="Clip actions" hidden>
+      <button class="clip-menu-item" type="button" role="menuitem" data-menu-action="edit"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span>Edit clip</span></button>
+      <button class="clip-menu-item" type="button" role="menuitem" data-menu-action="pin"><svg class="icon" aria-hidden="true"><use id="clip-menu-pin-icon" href="#i-pin"/></svg><span id="clip-menu-pin-label">Pin clip</span></button>
+      <button class="clip-menu-item" type="button" role="menuitem" data-menu-action="rename"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span>Rename…</span></button>
+      <button class="clip-menu-item" type="button" role="menuitem" data-menu-action="copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button>
+      <button class="clip-menu-item" type="button" role="menuitem" data-menu-action="reveal"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Show in folder</span></button>
+      <div class="clip-menu-sep" role="separator"></div>
+      <button class="clip-menu-item is-danger" type="button" role="menuitem" data-menu-action="delete"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span>Delete clip</span></button>
+    </div>
+
     <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
     <!-- CLIP VIEWER -->
@@ -921,6 +946,8 @@
               <div class="timeline-rail">
                 <div class="timeline-track" id="timeline-track" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" aria-valuemax="30000" aria-valuenow="0">
                   <div class="timeline-tick" aria-hidden="true"></div>
+                  <div class="timeline-pieces" id="timeline-pieces" aria-hidden="true"></div>
+                  <div class="timeline-bleeps" id="timeline-bleeps" aria-hidden="true"></div>
                   <div class="timeline-band" id="timeline-band"></div>
                   <div class="timeline-playhead" id="timeline-playhead"></div>
                 </div>
@@ -935,6 +962,15 @@
                   </button>
                   <button class="btn btn-secondary btn-compact" id="edit-set-in" type="button" title="Set the start at the playhead (I)">Set start</button>
                   <button class="btn btn-secondary btn-compact" id="edit-set-out" type="button" title="Set the end at the playhead (O)">Set end</button>
+                  <button class="btn btn-secondary btn-compact" id="edit-split" type="button" title="Split the selected piece at the playhead (S)">
+                    <svg class="icon" aria-hidden="true"><use href="#i-split"/></svg>
+                    Split
+                  </button>
+                  <button class="btn btn-secondary btn-compact" id="edit-delete-piece" type="button" title="Remove the selected piece from the copy">Delete piece</button>
+                  <button class="btn btn-secondary btn-compact" id="edit-add-bleep" type="button" title="Add a bleep tone over the selected piece">
+                    <svg class="icon" aria-hidden="true"><use href="#i-bleep"/></svg>
+                    Add bleep
+                  </button>
                 </div>
                 <div class="timeline-readout"><span id="timeline-current">0:00.0</span><span class="sep">/</span><span id="timeline-total">0:30.0</span></div>
               </div>
@@ -948,7 +984,7 @@
                 <input class="range" id="trim-end" type="range" min="0" max="30000" step="100" value="30000">
                 <output id="trim-end-label" for="trim-end">0:30.0</output>
               </div>
-              <p class="timeline-hint">Drag the start and end handles on the bar, or click the bar to move the playhead. Press I and O to set the start and end.</p>
+              <p class="timeline-hint">Click a piece to select it, then drag its edges or use the sliders. Press S to split it at the playhead. Playback skips deleted gaps. I and O set the piece start and end.</p>
             </div>
           </div>
         </div>
@@ -1038,6 +1074,10 @@
               </label>
             </div>
             <div class="edit-audio" id="edit-audio" role="group" aria-label="Clip audio levels">
+              <div class="track-head" id="edit-master-head">
+                <span class="edit-label">Clip audio</span>
+                <span class="edit-sub">Volume and channels</span>
+              </div>
               <div class="audio-row">
                 <label for="edit-volume">Volume</label>
                 <input class="range" id="edit-volume" type="range" min="0" max="200" step="5" value="100">
@@ -1055,6 +1095,12 @@
                   <output id="edit-right-label" for="edit-right">100%</output>
                 </div>
               </div>
+            </div>
+            <div class="edit-tracks" id="edit-tracks" role="group" aria-label="App tracks" hidden></div>
+            <p class="edit-track-note" id="edit-track-note" hidden>App tracks: lower, boost, or mute each app on its own, like a volume mixer. The mix is previewed on play and saved with the copy.</p>
+            <div class="edit-bleeps" id="edit-bleep-box" hidden>
+              <span class="edit-label">Bleeps</span>
+              <div class="bleep-list" id="edit-bleep-list"></div>
             </div>
             <p class="edit-summary" id="edit-summary">New copy: full clip</p>
             <div class="edit-save-bar">

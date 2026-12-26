@@ -1,3 +1,4 @@
+use crate::audio::{MAX_APP_STREAMS, STEM_DIR, STEM_EVENTS, STEM_MODE_FILE};
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::state::Shared;
@@ -8,13 +9,28 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GB: u64 = 1024 * 1024 * 1024;
+/// Makes each export list file name unique when two saves overlap.
+static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// One separate audio track inside a clip file, recorded from one app (or
+/// the microphone) when the buffer was running with app tracks on.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClipStem {
+    pub name: String,
+    /// Audio stream index in the clip file (`a:track`): 1 is the first stem.
+    /// Stream `a:0` is always the full mix.
+    pub track: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -34,6 +50,8 @@ pub struct Clip {
     pub pinned: bool,
     pub thumbnail: String,
     pub source: String,
+    /// Per-app audio tracks in the clip file. Empty for clips without them.
+    pub stems: Vec<ClipStem>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -74,6 +92,36 @@ pub struct MediaProbe {
     pub audio_layout: String,
 }
 
+/// A piece of the source clip that is kept in an edited copy, in source time.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Playback level of one app track (0.0 to 2.0, 100% when missing).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackGain {
+    pub track: u32,
+    pub gain: f64,
+}
+
+impl Default for TrackGain {
+    fn default() -> Self {
+        Self { track: 0, gain: 1.0 }
+    }
+}
+
+/// A range of the source clip where a bleep tone replaces the sound.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BleepRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EditOptions {
@@ -88,6 +136,12 @@ pub struct EditOptions {
     /// Left and right channel trims from 0.0 to 2.0 (0% to 200%).
     pub left: f64,
     pub right: f64,
+    /// Kept pieces of the clip in source time. Empty keeps `start_ms..end_ms`.
+    pub segments: Vec<EditSegment>,
+    /// Per-app track levels for clips that have `stems` in the library.
+    pub tracks: Vec<TrackGain>,
+    /// Bleep ranges in source time.
+    pub bleeps: Vec<BleepRange>,
 }
 
 impl Default for EditOptions {
@@ -102,6 +156,9 @@ impl Default for EditOptions {
             volume: 1.0,
             left: 1.0,
             right: 1.0,
+            segments: Vec::new(),
+            tracks: Vec::new(),
+            bleeps: Vec::new(),
         }
     }
 }
@@ -429,6 +486,7 @@ pub fn reconcile_library(shared: &Arc<Shared>, clips_dir: &Path) -> Library {
                 pinned: false,
                 thumbnail,
                 source: "imported".into(),
+                stems: Vec::new(),
             });
         }
     }
@@ -695,44 +753,91 @@ fn gain_filter(layout: &str, gain_left: f64, gain_right: f64) -> String {
     out
 }
 
-/// Builds the audio filter chain for an edited copy. Channel gains apply to
-/// every layout through `gain_filter`, which folds multichannel audio down to
-/// stereo at a level-safe scale. The preview uses the same gains through Web
-/// Audio in `ui/app.js`.
-fn audio_filters(speed: f64, layout: &str, gain_left: f64, gain_right: f64) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if (gain_left - 1.0).abs() > 0.0005 || (gain_right - 1.0).abs() > 0.0005 {
-        parts.push(gain_filter(layout, gain_left, gain_right));
-    }
-    if (speed - 1.0).abs() > 0.001 {
-        parts.push(format!("atempo={speed:.3}"));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(","))
-    }
-}
-
 fn concat_list_line(path: &Path) -> String {
     let escaped = path.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
     format!("file '{escaped}'\n")
 }
 
-pub fn spawn_export(
-    shared: Arc<Shared>,
-    run_dir: PathBuf,
-    list_csv: PathBuf,
-    requested_secs: u32,
-    ring_count: u32,
-    fps_hint: u32,
-    reply: Sender<Result<Clip, String>>,
-) {
+/// Checks a finished export against what was asked for. Ring segments that
+/// were out of step used to export as a stretched file that played badly or
+/// not at all; a clear error is better than keeping such a clip.
+fn export_problem(info: &MediaProbe, expected_secs: f64, fps_hint: u32) -> Option<String> {
+    let got_ms = info.duration_ms as f64;
+    let want_ms = expected_secs.max(0.0) * 1000.0;
+    if got_ms > want_ms * 1.03 + 800.0 || got_ms + 800.0 < want_ms * 0.9 {
+        return Some(format!(
+            "The clip came out {:.0} s long instead of {:.0} s, so it was not saved. Try again; if it repeats, restart the buffer.",
+            got_ms / 1000.0,
+            expected_secs.max(0.0)
+        ));
+    }
+    if fps_hint > 0 && info.fps > 0.0 && info.fps < fps_hint as f64 * 0.6 {
+        return Some(format!(
+            "The clip came out at {:.0} fps instead of {fps_hint} fps, so it was not saved. Try again; if it repeats, restart the buffer.",
+            info.fps
+        ));
+    }
+    None
+}
+
+/// Waits for the segment that holds the moment of the save to close, then
+/// returns the segment list to export. Normally the open segment closes within
+/// a second. A still screen can keep it open for minutes, so after `patience`
+/// the newest closed segments are used as they are: a clip that ends a little
+/// earlier is better than no clip.
+fn wait_for_segments(
+    mut read: impl FnMut() -> Vec<Segment>,
+    quitting: impl Fn() -> bool,
+    baseline: f64,
+    patience: Duration,
+    poll: Duration,
+) -> Result<Vec<Segment>, String> {
+    let started = Instant::now();
+    let needed = baseline + 0.15;
+    loop {
+        if quitting() {
+            return Err("Glint is closing, so the clip was not saved.".into());
+        }
+        let segs = read();
+        if !segs.is_empty() && segs.last().map(|s| s.end).unwrap_or(0.0) >= needed {
+            return Ok(segs);
+        }
+        if started.elapsed() >= patience {
+            return if segs.is_empty() {
+                Err("The buffer has no finished footage yet. Let it run for a moment and try again.".into())
+            } else {
+                Ok(segs)
+            };
+        }
+        thread::sleep(poll);
+    }
+}
+
+pub struct ExportJob {
+    pub run_dir: PathBuf,
+    pub list_csv: PathBuf,
+    pub requested_secs: u32,
+    pub ring_count: u32,
+    pub fps_hint: u32,
+    pub live: bool,
+    pub reply: Sender<Result<Clip, String>>,
+}
+
+pub fn spawn_export(shared: Arc<Shared>, job: ExportJob) {
+    let ExportJob {
+        run_dir,
+        list_csv,
+        requested_secs,
+        ring_count,
+        fps_hint,
+        live,
+        reply,
+    } = job;
     shared.saving.fetch_add(1, Ordering::SeqCst);
     shared.emit("clip-saving", serde_json::json!({ "seconds": requested_secs }));
     let worker = shared.clone();
     thread::spawn(move || {
-        let result = export_now(&worker, &run_dir, &list_csv, requested_secs, ring_count, fps_hint);
+        let result = export_now(&worker, &run_dir, &list_csv, requested_secs, ring_count, fps_hint, live);
         worker.saving.fetch_sub(1, Ordering::SeqCst);
         match result {
             Ok(clip) => {
@@ -754,7 +859,8 @@ fn export_now(
     list_csv: &Path,
     requested_secs: u32,
     ring_count: u32,
-    _fps_hint: u32,
+    fps_hint: u32,
+    live: bool,
 ) -> Result<Clip, String> {
     if !shared.tools.found {
         return Err("The FFmpeg engine is missing, so the clip could not be exported.".into());
@@ -770,23 +876,21 @@ fn export_now(
     // one new segment ending after it is the segment that contains the press.
     // Do not add elapsed wall time here: segment timestamps advance at media
     // speed, not slightly faster, so that would wait forever for some presses.
-    let baseline = read_segment_list(list_csv).last().map(|s| s.end).unwrap_or(0.0);
-    let wait_started = Instant::now();
-    let needed = baseline + 0.15;
-    let segments = loop {
-        if shared.quitting.load(Ordering::SeqCst) {
-            return Err("Glint is closing, so the clip was not saved.".into());
-        }
-        let segs = read_segment_list(list_csv);
-        let last_end = segs.last().map(|s| s.end).unwrap_or(0.0);
-        if !segs.is_empty() && last_end >= needed {
-            break segs;
-        }
-        if wait_started.elapsed() > Duration::from_secs(9) {
-            return Err("The buffer did not finish a segment in time. Try again.".into());
-        }
-        thread::sleep(Duration::from_millis(70));
+    // A kept ring is no longer written, so it will not close another segment
+    // and its newest closed seconds are used at once.
+    let patience = if live {
+        Duration::from_millis(2500)
+    } else {
+        Duration::ZERO
     };
+    let baseline = read_segment_list(list_csv).last().map(|s| s.end).unwrap_or(0.0);
+    let segments = wait_for_segments(
+        || read_segment_list(list_csv),
+        || shared.quitting.load(Ordering::SeqCst),
+        baseline,
+        patience,
+        Duration::from_millis(70),
+    )?;
 
     // Only the newest `ring_count` list entries still exist on disk after wrapping.
     let start_at = segments.len().saturating_sub(ring_count.max(4) as usize);
@@ -812,7 +916,11 @@ fn export_now(
         return Err("The buffer has no finished footage yet. Let it run for a moment and try again.".into());
     }
 
-    let list_path = run_dir.join(format!("export-{}.txt", now_ms()));
+    let list_path = run_dir.join(format!(
+        "export-{}-{}.txt",
+        now_ms(),
+        EXPORT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut list_text = String::new();
     for seg in &chosen {
         list_text.push_str(&concat_list_line(&run_dir.join(&seg.file)));
@@ -822,15 +930,23 @@ fn export_now(
     let stem = unique_stem(&clips_dir, &clip_stem_now());
     let part_path = clips_dir.join(format!("{stem}.part.mp4"));
     let final_path = clips_dir.join(format!("{stem}.mp4"));
+    // Claim the name now so a second save in the same second takes another one.
+    fs::write(&part_path, b"").map_err(|e| format!("Could not start the clip file: {e}"))?;
 
-    let output = hidden_command(&ffmpeg)
+    let spawned = hidden_command(&ffmpeg)
         .args(["-hide_banner", "-loglevel", "warning", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path)
         .args(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
         .arg(&part_path)
-        .output()
-        .map_err(|e| format!("The clip export could not start: {e}"))?;
+        .output();
     let _ = fs::remove_file(&list_path);
+    let output = match spawned {
+        Ok(output) => output,
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("The clip export could not start: {e}"));
+        }
+    };
 
     if !output.status.success() {
         let _ = fs::remove_file(&part_path);
@@ -845,12 +961,51 @@ fn export_now(
         let _ = fs::remove_file(&part_path);
         return Err("The clip export produced an empty file.".into());
     }
+
+    // Separate app tracks recorded with the buffer become extra audio streams
+    // in the saved clip. Without them the clip simply keeps the master mix.
+    let mut clip_stems: Vec<ClipStem> = Vec::new();
+    let clip_start = chosen[0].start;
+    let clip_end = chosen.last().map(|seg| seg.end).unwrap_or(clip_start);
+    match attach_app_stems(&ffmpeg, run_dir, &part_path, clip_start, clip_end) {
+        Ok(Some(stems)) => clip_stems = stems,
+        Ok(None) => {}
+        Err(e) => shared.log(format!("Clip saved without app tracks: {e}")),
+    }
+
+    // Read the finished file back before it enters the library. A clip that is
+    // stretched or at the wrong frame rate would not play right, so it is not
+    // kept. Missing sound is logged, but the picture is still saved.
+    let info = match probe_media(&ffmpeg, &part_path) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            shared.log(format!("Clip export rejected: {e}"));
+            return Err("The saved clip could not be read back, so it was not kept. Try again.".into());
+        }
+    };
+    let expected_secs = (clip_end - clip_start).max(0.0);
+    if let Some(problem) = export_problem(&info, expected_secs, fps_hint) {
+        let _ = fs::remove_file(&part_path);
+        shared.log(format!(
+            "Clip export rejected: {problem} ({} segments, expected {:.2} s, got {:.2} s at {:.2} fps, audio {})",
+            chosen.len(),
+            expected_secs,
+            info.duration_ms as f64 / 1000.0,
+            info.fps,
+            info.has_audio
+        ));
+        return Err(problem);
+    }
+    if cfg.audio_enabled() && !info.has_audio {
+        shared.log("Clip saved without sound: the ring segments held no audio.");
+    }
+
     fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&part_path);
         format!("Could not finish the clip file: {e}")
     })?;
 
-    let info = probe_media(&ffmpeg, &final_path).unwrap_or_default();
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let id = stem.clone();
     let thumb_path = thumb_for(&shared.paths, &id);
@@ -876,6 +1031,7 @@ fn export_now(
         pinned: false,
         thumbnail,
         source: "buffer".into(),
+        stems: clip_stems,
     };
 
     {
@@ -984,8 +1140,17 @@ pub fn disk_info(shared: &Arc<Shared>) -> DiskInfo {
     let (free_bytes, total_bytes) = disk_space(&clips_dir);
     let lib = shared.library.lock().unwrap_or_else(|e| e.into_inner());
     let library_bytes: u64 = lib.clips.iter().map(|c| c.size_bytes).sum();
-    // Video at the chosen bitrate plus 192 kbps AAC when audio is on.
-    let bytes_per_second = (cfg.bitrate_mbps as u64 * 1_000_000 / 8) + if cfg.audio_enabled() { 24_000 } else { 0 };
+    // Video at the chosen bitrate plus 192 kbps AAC when audio is on. With
+    // app tracks on, each app (up to the limit) plus the microphone keeps raw
+    // 48 kHz stereo s16le audio for the whole ring.
+    let audio_on = cfg.audio_enabled();
+    let raw_stem_bytes = if audio_on && cfg.app_mixer {
+        (MAX_APP_STREAMS as u64 + 1) * 48_000 * 4
+    } else {
+        0
+    };
+    let bytes_per_second =
+        (cfg.bitrate_mbps as u64 * 1_000_000 / 8) + if audio_on { 24_000 } else { 0 } + raw_stem_bytes;
     DiskInfo {
         clips_dir: clips_dir.to_string_lossy().to_string(),
         free_bytes,
@@ -1091,9 +1256,637 @@ pub fn rename_clip(shared: &Arc<Shared>, id: &str, new_name: &str) -> Result<Lib
     Ok(snapshot)
 }
 
-/// Makes an edited copy of a clip: trims the range, crops to an aspect ratio,
-/// changes speed, applies a color look, and can mute the audio or change the
-/// clip volume and the left and right channels. The source clip is never changed.
+/// Most pieces one edited copy can keep.
+const MAX_SEGMENTS: usize = 32;
+/// Most bleep ranges one edited copy can have.
+const MAX_BLEEPS: usize = 16;
+const MIN_PIECE_MS: u64 = 50;
+const MIN_KEPT_MS: u64 = 500;
+const STEM_FRAMES_PER_SEC: i64 = 48_000;
+const STEM_FRAME_BYTES: usize = 4; // stereo s16le
+/// Stems whose peak (i16) stays at or below this are silence and get no track.
+const SILENT_PEAK: u16 = 24;
+
+/// Works out which parts of the source clip an edited copy keeps, in source
+/// time. Without `segments` the classic `start_ms..end_ms` range is used.
+fn kept_segments(options: &EditOptions, duration_ms: u64) -> Result<Vec<(u64, u64)>, String> {
+    if duration_ms < MIN_KEPT_MS {
+        return Err("This clip is too short to edit.".into());
+    }
+    if options.segments.is_empty() {
+        let start = options.start_ms.min(duration_ms - MIN_KEPT_MS);
+        let end = if options.end_ms == 0 { duration_ms } else { options.end_ms.min(duration_ms) };
+        if end < start + MIN_KEPT_MS {
+            return Err("Choose a range of at least half a second.".into());
+        }
+        return Ok(vec![(start, end)]);
+    }
+    if options.segments.len() > MAX_SEGMENTS {
+        return Err(format!("A clip can be cut into at most {MAX_SEGMENTS} pieces."));
+    }
+    let mut pieces: Vec<(u64, u64)> = options
+        .segments
+        .iter()
+        .filter_map(|piece| {
+            let start = piece.start_ms.min(duration_ms);
+            let end = if piece.end_ms == 0 { duration_ms } else { piece.end_ms.min(duration_ms) };
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    pieces.sort_by_key(|piece| piece.0);
+    for pair in pieces.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err("Pieces cannot overlap. Move one of them first.".into());
+        }
+    }
+    pieces.retain(|(start, end)| end - start >= MIN_PIECE_MS);
+    if pieces.is_empty() {
+        return Err("Keep at least one piece of the clip.".into());
+    }
+    let total: u64 = pieces.iter().map(|(start, end)| end - start).sum();
+    if total < MIN_KEPT_MS {
+        return Err("Keep at least half a second of video.".into());
+    }
+    Ok(pieces)
+}
+
+/// Cleans up bleep ranges: clamps them to the clip, sorts them, and joins
+/// ranges that touch or overlap. Bleeps shorter than a video frame are dropped.
+fn normalized_bleeps(options: &EditOptions, duration_ms: u64) -> Result<Vec<(u64, u64)>, String> {
+    let mut ranges: Vec<(u64, u64)> = options
+        .bleeps
+        .iter()
+        .filter_map(|bleep| {
+            let start = bleep.start_ms.min(duration_ms);
+            let end = if bleep.end_ms == 0 { duration_ms } else { bleep.end_ms.min(duration_ms) };
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.0);
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged.retain(|(start, end)| end - start >= MIN_PIECE_MS);
+    if merged.len() > MAX_BLEEPS {
+        return Err(format!("Use at most {MAX_BLEEPS} bleeps in one clip."));
+    }
+    Ok(merged)
+}
+
+/// Moves bleep ranges from source time to the kept timeline before speed is
+/// applied: the time of the audio that is actually in the edited copy.
+fn bleep_output_ranges(bleeps: &[(u64, u64)], kept: &[(u64, u64)]) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut offset = 0u64;
+    for &(seg_start, seg_end) in kept {
+        for &(bleep_start, bleep_end) in bleeps {
+            let start = bleep_start.max(seg_start);
+            let end = bleep_end.min(seg_end);
+            if end <= start {
+                continue;
+            }
+            let from = (offset + (start - seg_start)) as f64 / 1000.0;
+            let to = (offset + (end - seg_start)) as f64 / 1000.0;
+            if let Some(last) = out.last_mut() {
+                if (from - last.1).abs() < 0.0005 {
+                    last.1 = to;
+                    continue;
+                }
+            }
+            out.push((from, to));
+        }
+        offset += seg_end - seg_start;
+    }
+    out
+}
+
+/// Levels for each app track of a clip, in clip order. Missing tracks stay at
+/// 100%; levels are kept between 0% and 200%.
+fn stem_gains(stems: &[ClipStem], tracks: &[TrackGain]) -> Vec<(u32, f64)> {
+    stems
+        .iter()
+        .map(|stem| {
+            let gain = tracks
+                .iter()
+                .find(|track| track.track == stem.track)
+                .map(|track| gain_value(track.gain, 1.0))
+                .unwrap_or(1.0);
+            (stem.track, gain)
+        })
+        .collect()
+}
+
+/// How the copied audio is built.
+enum EditAudio<'a> {
+    /// Clips without app tracks: fold the master audio to stereo and apply
+    /// the master and channel levels.
+    Legacy {
+        layout: &'a str,
+        gain_left: f64,
+        gain_right: f64,
+    },
+    /// Clips with app tracks: sum the tracks with their own levels. The
+    /// master stream of the source is not used.
+    Stems(&'a [(u32, f64)]),
+}
+
+struct EditGraph {
+    filter: String,
+    /// True when the graph reads the bleep tone from input 1.
+    bleep_input: bool,
+}
+
+/// Builds the FFmpeg filter graph for an edited copy.
+///
+/// Input 0 is the source clip trimmed with `-ss`/`-t` to the span of the
+/// kept pieces, so every time in the graph is relative to the start of
+/// `kept[0]`. Video pieces are trimmed and joined, then cropped, graded and
+/// sped up. Audio pieces are trimmed and joined the same way, mixed (master
+/// or app tracks), gated with the bleep tone where bleep ranges fall, and
+/// finally sped up. When bleeps are present, input 1 is a 1 kHz stereo tone
+/// at 25% level (see `bleep_input_args`).
+fn edit_filtergraph(
+    kept: &[(u64, u64)],
+    look_chain: &str,
+    speed: f64,
+    audio: Option<&EditAudio>,
+    bleeps: &[(f64, f64)],
+) -> EditGraph {
+    let base = kept[0].0;
+    let count = kept.len();
+    let kept_s: f64 = kept.iter().map(|(start, end)| (end - start) as f64).sum::<f64>() / 1000.0;
+    let rel = |ms: u64| (ms - base) as f64 / 1000.0;
+    let mut parts: Vec<String> = Vec::new();
+
+    for (index, &(start, end)) in kept.iter().enumerate() {
+        parts.push(format!(
+            "[0:v:0]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS[v{index}]",
+            rel(start),
+            rel(end)
+        ));
+    }
+    let mut video = "v0".to_string();
+    if count > 1 {
+        let inputs: String = (0..count).map(|index| format!("[v{index}]")).collect();
+        parts.push(format!("{inputs}concat=n={count}:v=1:a=0[vcat]"));
+        video = "vcat".into();
+    }
+    let mut post = look_chain.trim().to_string();
+    if (speed - 1.0).abs() > 0.001 {
+        if !post.is_empty() {
+            post.push(',');
+        }
+        post.push_str(&format!("setpts={:.6}*PTS", 1.0 / speed));
+    }
+    if post.is_empty() {
+        post.push_str("null");
+    }
+    parts.push(format!("[{video}]{post}[vout]"));
+
+    if let Some(audio) = audio {
+        // Bleep ranges as an FFmpeg boolean expression in kept (pre-speed) time.
+        let gate = if bleeps.is_empty() {
+            None
+        } else {
+            Some(
+                bleeps
+                    .iter()
+                    .map(|(start, end)| format!("between(t,{start:.4},{end:.4})"))
+                    .collect::<Vec<_>>()
+                    .join("+"),
+            )
+        };
+        let mut current = match audio {
+            EditAudio::Legacy {
+                layout,
+                gain_left,
+                gain_right,
+            } => {
+                for (index, &(start, end)) in kept.iter().enumerate() {
+                    parts.push(format!(
+                        "[0:a:0]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[la{index}]",
+                        rel(start),
+                        rel(end)
+                    ));
+                }
+                let joined = if count > 1 {
+                    let inputs: String = (0..count).map(|index| format!("[la{index}]")).collect();
+                    parts.push(format!("{inputs}concat=n={count}:v=0:a=1[lcat]"));
+                    "lcat".to_string()
+                } else {
+                    "la0".to_string()
+                };
+                parts.push(format!(
+                    "[{joined}]{}[lmix]",
+                    gain_filter(layout, *gain_left, *gain_right)
+                ));
+                "lmix".to_string()
+            }
+            EditAudio::Stems(stems) => {
+                let mut labels: Vec<String> = Vec::new();
+                for (track_index, &(track, gain)) in stems.iter().enumerate() {
+                    for (index, &(start, end)) in kept.iter().enumerate() {
+                        parts.push(format!(
+                            "[0:a:{track}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[st{track_index}_{index}]",
+                            rel(start),
+                            rel(end)
+                        ));
+                    }
+                    let joined = if count > 1 {
+                        let inputs: String = (0..count)
+                            .map(|index| format!("[st{track_index}_{index}]"))
+                            .collect();
+                        parts.push(format!("{inputs}concat=n={count}:v=0:a=1[st{track_index}c]"));
+                        format!("st{track_index}c")
+                    } else {
+                        format!("st{track_index}_0")
+                    };
+                    // Two explicit branches: one for the stored track and one
+                    // for its level in the mix. (An explicit asplit keeps
+                    // FFmpeg from rewriting a shared stream into the source.)
+                    parts.push(format!(
+                        "[{joined}]asplit=2[st{track_index}s][st{track_index}g]"
+                    ));
+                    // Stored track: the same cuts, bleep gate, and speed at its
+                    // own level, so an edited copy can be mixed again later.
+                    let mut stem_chain: Vec<String> = Vec::new();
+                    if let Some(gate) = &gate {
+                        stem_chain.push(format!(
+                            "volume=volume='if(gt({gate},0),0,1)':eval=frame"
+                        ));
+                    }
+                    if (speed - 1.0).abs() > 0.001 {
+                        stem_chain.push(format!("atempo={speed:.3}"));
+                    }
+                    if stem_chain.is_empty() {
+                        stem_chain.push("anull".into());
+                    }
+                    // Cap at the kept length so the stored track always matches
+                    // the mixed audio, even when the mix carries extra frames.
+                    parts.push(format!(
+                        "[st{track_index}s]atrim=end={kept_s:.3},asetpts=PTS-STARTPTS,{}[stemout{track_index}]",
+                        stem_chain.join(",")
+                    ));
+                    let label = format!("st{track_index}m");
+                    parts.push(format!("[st{track_index}g]volume={gain:.4}[{label}]"));
+                    labels.push(format!("[{label}]"));
+                }
+                if labels.len() == 1 {
+                    parts.push(format!("{}anull[smix]", labels[0]));
+                } else {
+                    parts.push(format!(
+                        "{}amix=inputs={}:normalize=0:duration=longest[smix]",
+                        labels.concat(),
+                        labels.len()
+                    ));
+                }
+                "smix".to_string()
+            }
+        };
+        // Cap the mix at the kept length so the output never runs longer than
+        // the kept pieces (amix can carry extra frames when stems are shared).
+        parts.push(format!(
+            "[{current}]atrim=end={kept_s:.3},asetpts=PTS-STARTPTS[acap]"
+        ));
+        current = "acap".into();
+        if let Some(gate) = &gate {
+            parts.push(format!(
+                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt({gate},0),1,0)':eval=frame[bleeptone]"
+            ));
+            // A bleep replaces the sound: the mixed audio is silent under it.
+            parts.push(format!(
+                "[{current}]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt({gate},0),0,1)':eval=frame[mainmix]"
+            ));
+            parts.push("[mainmix][bleeptone]amix=inputs=2:duration=first:normalize=0[premix]".into());
+            current = "premix".into();
+        }
+        if (speed - 1.0).abs() > 0.001 {
+            parts.push(format!("[{current}]atempo={speed:.3}[aout]"));
+        } else {
+            parts.push(format!("[{current}]anull[aout]"));
+        }
+    }
+
+    EditGraph {
+        filter: parts.join(";"),
+        bleep_input: audio.is_some() && !bleeps.is_empty(),
+    }
+}
+
+/// Lavfi input that plays a 1 kHz stereo tone at 25% level for `seconds`.
+fn bleep_input_args(kept_s: f64) -> Vec<String> {
+    vec![
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        format!("aevalsrc=0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t):s=48000:d={kept_s:.3}"),
+    ]
+}
+
+/// One app track found in a buffer run's stem log.
+#[derive(Debug, PartialEq)]
+struct StemEvent {
+    id: u32,
+    name: String,
+    start: f64,
+    end: f64,
+}
+
+/// Reads `events.log`: `start\tid\tt\tname` and `stop\tid\tt` lines.
+fn read_stem_events(path: &Path) -> Vec<StemEvent> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<StemEvent> = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        match cols.as_slice() {
+            ["start", id, time, name] => {
+                let (Ok(id), Ok(time)) = (id.parse::<u32>(), time.parse::<f64>()) else {
+                    continue;
+                };
+                if out.iter().any(|event| event.id == id) {
+                    continue;
+                }
+                let name = name.trim();
+                let name = if name.is_empty() { format!("App {id}") } else { name.to_string() };
+                out.push(StemEvent {
+                    id,
+                    name,
+                    start: time,
+                    end: time,
+                });
+            }
+            ["stop", id, time] => {
+                let (Ok(id), Ok(time)) = (id.parse::<u32>(), time.parse::<f64>()) else {
+                    continue;
+                };
+                if let Some(event) = out.iter_mut().find(|event| event.id == id) {
+                    event.end = event.end.max(time);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.retain(|event| event.end > event.start);
+    out.sort_by_key(|event| event.id);
+    out
+}
+
+/// Cuts the raw s16le 48 kHz stereo samples between `start_s` and `end_s` out
+/// of a stem's per-second chunk files. Seconds with no chunk are silence.
+fn window_raw(stem_dir: &Path, start_s: f64, end_s: f64) -> Vec<u8> {
+    let start_frame = (start_s * STEM_FRAMES_PER_SEC as f64).round() as i64;
+    let end_frame = (end_s * STEM_FRAMES_PER_SEC as f64).round() as i64;
+    let frames = (end_frame - start_frame).max(0) as usize;
+    let mut out = vec![0u8; frames * STEM_FRAME_BYTES];
+    if frames == 0 || !stem_dir.is_dir() {
+        return out;
+    }
+    let first_sec = start_frame.div_euclid(STEM_FRAMES_PER_SEC).max(0);
+    let last_sec = ((end_frame - 1).div_euclid(STEM_FRAMES_PER_SEC)).max(first_sec);
+    for sec in first_sec..=last_sec {
+        let Ok(chunk) = fs::read(stem_dir.join(format!("{sec:06}.raw"))) else {
+            continue;
+        };
+        let chunk_start = sec * STEM_FRAMES_PER_SEC;
+        let chunk_frames = (chunk.len() / STEM_FRAME_BYTES) as i64;
+        let from = chunk_start.max(start_frame);
+        let to = (chunk_start + chunk_frames).min(end_frame);
+        if to <= from {
+            continue;
+        }
+        let src = ((from - chunk_start) as usize) * STEM_FRAME_BYTES;
+        let dst = ((from - start_frame) as usize) * STEM_FRAME_BYTES;
+        let len = ((to - from) as usize) * STEM_FRAME_BYTES;
+        out[dst..dst + len].copy_from_slice(&chunk[src..src + len]);
+    }
+    out
+}
+
+/// Largest absolute sample value in raw s16le bytes.
+fn peak_u16(bytes: &[u8]) -> u16 {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair).unsigned_abs())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Adds the per-app tracks of the buffer run to a freshly saved clip.
+///
+/// Only runs when the buffer recorded separate app tracks (`mode` = apps).
+/// Each app that was audible during the clip window becomes an audio stream
+/// (AAC 128 kbps, 48 kHz stereo) after the copied master stream `a:0`, and
+/// its name and stream index are returned for the library entry. Returns
+/// `Ok(None)` when there are no tracks to add; the caller keeps the master
+/// only clip on error too.
+fn attach_app_stems(
+    ffmpeg: &str,
+    run_dir: &Path,
+    part_path: &Path,
+    clip_start: f64,
+    clip_end: f64,
+) -> Result<Option<Vec<ClipStem>>, String> {
+    let clips_dir = part_path
+        .parent()
+        .ok_or_else(|| "The clip folder is unavailable.".to_string())?;
+    let root = run_dir.join(STEM_DIR);
+    let mode = fs::read_to_string(root.join(STEM_MODE_FILE)).unwrap_or_default();
+    if mode.trim() != "apps" {
+        return Ok(None);
+    }
+    let events = read_stem_events(&root.join(STEM_EVENTS));
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let length_ms = ((clip_end - clip_start) * 1000.0).round().max(0.0) as u64;
+    if length_ms == 0 {
+        return Ok(None);
+    }
+
+    // Group by app name so an app that restarts inside the clip stays one track.
+    let mut groups: Vec<(String, Vec<&StemEvent>)> = Vec::new();
+    for event in &events {
+        // Apps that started after the clip or stopped before it add nothing.
+        if event.end <= clip_start + 0.02 || event.start >= clip_end - 0.02 {
+            continue;
+        }
+        match groups.iter_mut().find(|(name, _)| *name == event.name) {
+            Some((_, list)) => list.push(event),
+            None => groups.push((event.name.clone(), vec![event])),
+        }
+    }
+    let stamp = now_ms();
+    let mut raw_files: Vec<(String, PathBuf)> = Vec::new();
+    for (name, list) in &groups {
+        let first = window_raw(&root.join(list[0].id.to_string()), clip_start, clip_end);
+        let bytes = if list.len() == 1 {
+            first
+        } else {
+            let mut mixed = first;
+            for event in &list[1..] {
+                let more = window_raw(&root.join(event.id.to_string()), clip_start, clip_end);
+                for (dst, src) in mixed.as_chunks_mut::<2>().0.iter_mut().zip(more.as_chunks::<2>().0.iter()) {
+                    let sum = i16::from_le_bytes(*dst) as i32 + i16::from_le_bytes(*src) as i32;
+                    *dst = (sum.clamp(-32768, 32767) as i16).to_le_bytes();
+                }
+            }
+            mixed
+        };
+        if peak_u16(&bytes) <= SILENT_PEAK {
+            continue;
+        }
+        let raw_path = run_dir.join(format!("attach-{stamp}-{}.raw", raw_files.len()));
+        fs::write(&raw_path, &bytes).map_err(|e| format!("Could not prepare an app track: {e}"))?;
+        raw_files.push((name.clone(), raw_path));
+    }
+    if raw_files.is_empty() {
+        return Ok(None);
+    }
+
+    let remux_path = clips_dir.join(format!("Glint_attach_{stamp}.part.mp4"));
+    let mut command = hidden_command(ffmpeg);
+    command
+        .args(["-hide_banner", "-loglevel", "warning", "-y", "-i"])
+        .arg(part_path);
+    for (_, raw_path) in &raw_files {
+        command
+            .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
+            .arg(raw_path);
+    }
+    command.args(["-map", "0:v:0", "-map", "0:a:0"]);
+    for index in 0..raw_files.len() {
+        command.args(["-map", &format!("{}:a:0", index + 1)]);
+    }
+    // Stream 0 is the copied master mix; every app track is AAC 128 kbps.
+    command.args([
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-c:a:0", "copy",
+    ]);
+    for (index, (name, _)) in raw_files.iter().enumerate() {
+        command.args([
+            &format!("-metadata:s:a:{}", index + 1),
+            &format!("title={name}"),
+        ]);
+    }
+    let output = command
+        .args(["-movflags", "+faststart"])
+        .arg(&remux_path)
+        .output();
+    for (_, raw_path) in &raw_files {
+        let _ = fs::remove_file(raw_path);
+    }
+    let output = output.map_err(|e| format!("The app tracks remux could not start: {e}"))?;
+    let size = fs::metadata(&remux_path).map(|m| m.len()).unwrap_or(0);
+    if !output.status.success() || size == 0 {
+        let _ = fs::remove_file(&remux_path);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(3).collect();
+        return Err(format!(
+            "The app tracks remux failed. {}",
+            tail.into_iter().rev().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    if let Err(e) = fs::rename(&remux_path, part_path) {
+        let _ = fs::remove_file(&remux_path);
+        return Err(format!("Could not finish the app tracks file: {e}"));
+    }
+    let stems = raw_files
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| ClipStem {
+            name: name.clone(),
+            track: (index + 1) as u32,
+            start_ms: 0,
+            end_ms: length_ms,
+        })
+        .collect();
+    Ok(Some(stems))
+}
+
+/// One app track decoded to a WAV file for the editor preview.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewStem {
+    pub track: u32,
+    pub name: String,
+    pub path: String,
+}
+
+/// Decodes every app track of a clip to a WAV file under the cache folder so
+/// the editor can play and mix the tracks in the browser while previewing.
+pub fn preview_stems(shared: &Arc<Shared>, id: &str) -> Result<Vec<PreviewStem>, String> {
+    if !shared.tools.found {
+        return Err("The FFmpeg engine is missing, so audio tracks cannot be previewed.".into());
+    }
+    let ffmpeg = shared.tools.ffmpeg_path.clone();
+    let source = {
+        let lib = shared.library.lock().unwrap_or_else(|e| e.into_inner());
+        lib.clips
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| "That clip is no longer in the library.".to_string())?
+    };
+    if source.stems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let src_path = PathBuf::from(&source.path);
+    if !src_path.is_file() {
+        return Err("The clip file is missing from disk.".into());
+    }
+    // One folder per clip, so previews of another clip never remove these files.
+    let folder: String = source
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let dir = shared.paths.cache_dir.join("preview").join(folder);
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare audio previews: {e}"))?;
+    let mut out = Vec::new();
+    for stem in &source.stems {
+        let dest = dir.join(format!("stem-{}.wav", stem.track));
+        let output = hidden_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&src_path)
+            .args([
+                "-map",
+                &format!("0:a:{}", stem.track),
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&dest)
+            .output()
+            .map_err(|e| format!("The audio preview could not start: {e}"))?;
+        if output.status.success() && dest.is_file() {
+            out.push(PreviewStem {
+                track: stem.track,
+                name: stem.name.clone(),
+                path: dest.to_string_lossy().to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Makes an edited copy of a clip: keeps the chosen pieces, crops to an aspect
+/// ratio, changes speed, applies a color look, and builds the audio from the
+/// master or from the app tracks with their own levels plus bleeps. The source
+/// clip is never changed.
 pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Result<Clip, String> {
     if !shared.tools.found {
         return Err("The FFmpeg engine is missing, so editing is unavailable.".into());
@@ -1115,14 +1908,10 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
     let duration_ms = if probe.duration_ms > 0 { probe.duration_ms } else { source.duration_ms };
     let width = if probe.width > 0 { probe.width } else { source.width };
     let height = if probe.height > 0 { probe.height } else { source.height };
-    if duration_ms < 500 {
-        return Err("This clip is too short to edit.".into());
-    }
-    let start_ms = options.start_ms.min(duration_ms - 500);
-    let end_ms = if options.end_ms == 0 { duration_ms } else { options.end_ms.min(duration_ms) };
-    if end_ms < start_ms + 500 {
-        return Err("Choose a range of at least half a second.".into());
-    }
+    let kept = kept_segments(options, duration_ms)?;
+    let bleeps_src = normalized_bleeps(options, duration_ms)?;
+    // A muted copy is silent: no sound effects are mixed into it.
+    let bleeps = if options.muted { Vec::new() } else { bleep_output_ranges(&bleeps_src, &kept) };
     let speed = if EDIT_SPEEDS.iter().any(|s| (s - options.speed).abs() < 0.001) {
         options.speed
     } else {
@@ -1141,57 +1930,110 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
     let volume = gain_value(options.volume, 1.0);
     let gain_left = gain_value(options.left, 1.0) * volume;
     let gain_right = gain_value(options.right, 1.0) * volume;
-    // Zero on both channels makes the copy silent, just like the mute switch.
-    let any_gain = gain_left > 0.0001 || gain_right > 0.0001;
-    let keep_audio = probe.has_audio && !options.muted && any_gain;
 
-    let mut filters: Vec<String> = Vec::new();
-    if let Some(crop) = crop_for_aspect(aspect, width, height) {
-        filters.push(crop);
-    }
-    if let Some(effect) = look_filter(look) {
-        filters.push(effect.to_string());
-    }
-    if (speed - 1.0).abs() > 0.001 {
-        filters.push(format!("setpts={:.6}*PTS", 1.0 / speed));
-    }
-    let sound_filter = if keep_audio {
-        audio_filters(speed, &probe.audio_layout, gain_left, gain_right)
+    // Clips with app tracks always keep their stems. The mixed stream `a:0`
+    // is built from the track levels (all zero when muted), so the copy can
+    // be opened in the editor again with every track still there.
+    let stems_mode = !source.stems.is_empty() && probe.has_audio;
+    let stem_levels: Vec<(u32, f64)> = if stems_mode {
+        stem_gains(&source.stems, &options.tracks)
+            .into_iter()
+            .map(|(track, gain)| (track, if options.muted { 0.0 } else { gain }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Zero gain on both master channels makes the copy silent, like mute.
+    let edit_audio = if !probe.has_audio {
+        None
+    } else if stems_mode {
+        Some(EditAudio::Stems(&stem_levels))
+    } else if !options.muted && (gain_left > 0.0001 || gain_right > 0.0001) {
+        Some(EditAudio::Legacy {
+            layout: &probe.audio_layout,
+            gain_left,
+            gain_right,
+        })
     } else {
         None
     };
+    let keep_audio = edit_audio.is_some();
 
-    let start_s = start_ms as f64 / 1000.0;
-    let range_s = (end_ms - start_ms) as f64 / 1000.0;
+    let mut look_parts: Vec<String> = Vec::new();
+    if let Some(crop) = crop_for_aspect(aspect, width, height) {
+        look_parts.push(crop);
+    }
+    if let Some(effect) = look_filter(look) {
+        look_parts.push(effect.to_string());
+    }
+    let graph = edit_filtergraph(
+        &kept,
+        &look_parts.join(","),
+        speed,
+        edit_audio.as_ref(),
+        &bleeps,
+    );
+    let kept_ms: u64 = kept.iter().map(|(start, end)| end - start).sum();
+    let kept_s = kept_ms as f64 / 1000.0;
+    let base_ms = kept[0].0;
+    let span_ms = kept.last().map(|piece| piece.1).unwrap_or(kept[0].1) - base_ms;
+    let base_s = base_ms as f64 / 1000.0;
+    let span_s = span_ms as f64 / 1000.0;
+
     let dir = src_path
         .parent()
         .ok_or_else(|| "The clip folder is unavailable.".to_string())?
         .to_path_buf();
-    let stem = unique_stem(&dir, &edit_stem_now());
-    let part_path = dir.join(format!("{stem}.part.mp4"));
-    let final_path = dir.join(format!("{stem}.mp4"));
+    let name = unique_stem(&dir, &edit_stem_now());
+    let part_path = dir.join(format!("{name}.part.mp4"));
+    let final_path = dir.join(format!("{name}.mp4"));
 
     let mut command = hidden_command(&ffmpeg);
-    // Both -ss and -t limit the input read, so speed changes do not shorten or
-    // lengthen the chosen range in the output.
+    // One input trimmed to the span of the kept pieces; the filter graph cuts
+    // the pieces out of it. This keeps speed changes from shortening or
+    // lengthening the chosen pieces.
     command
-        .args(["-hide_banner", "-loglevel", "warning", "-y", "-ss", &format!("{start_s:.3}"), "-t", &format!("{range_s:.3}"), "-i"])
-        .arg(&src_path)
-        .args(["-map", "0:v:0"]);
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y",
+            "-ss",
+            &format!("{base_s:.3}"),
+            "-t",
+            &format!("{span_s:.3}"),
+            "-i",
+        ])
+        .arg(&src_path);
+    if graph.bleep_input {
+        command.args(bleep_input_args(kept_s));
+    }
+    command.args(["-filter_complex", &graph.filter, "-map", "[vout]"]);
     if keep_audio {
-        command.args(["-map", "0:a:0?"]);
+        command.args(["-map", "[aout]"]);
+        if stems_mode {
+            // Every app track stays its own stream after the mixed one, cut,
+            // bleeped, and sped up by the same graph as the mix.
+            for index in 0..stem_levels.len() {
+                command.args(["-map", &format!("[stemout{index}]")]);
+            }
+        }
     } else {
         command.arg("-an");
     }
-    if !filters.is_empty() {
-        command.args(["-vf", &filters.join(",")]);
-    }
-    command.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]);
-    if let Some(filter) = sound_filter.as_deref() {
-        command.args(["-af", filter]);
-    }
+    command.args([
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+    ]);
     if keep_audio {
-        command.args(["-c:a", "aac", "-b:a", "192k"]);
+        command.args(["-c:a", "aac", "-b:a", "128k", "-b:a:0", "192k"]);
+        if stems_mode {
+            for (index, stem) in source.stems.iter().enumerate() {
+                command.args([
+                    &format!("-metadata:s:a:{}", index + 1),
+                    &format!("title={}", stem.name),
+                ]);
+            }
+        }
     }
     let output = command
         .args(["-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
@@ -1215,20 +2057,34 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
 
     let info = probe_media(&ffmpeg, &final_path).unwrap_or_default();
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-    let new_id = stem.clone();
+    let new_id = name.clone();
     let thumb_path = thumb_for(&shared.paths, &new_id);
     let thumbnail = if make_thumbnail(&ffmpeg, &final_path, &thumb_path, info.duration_ms) {
         thumb_path.to_string_lossy().to_string()
     } else {
         String::new()
     };
-    let expected_ms = ((end_ms - start_ms) as f64 / speed).round() as u64;
+    let expected_ms = (kept_ms as f64 / speed).round() as u64;
     let final_duration = if info.duration_ms > 0 { info.duration_ms } else { expected_ms.max(1) };
+    let copy_stems: Vec<ClipStem> = if stems_mode && keep_audio {
+        source
+            .stems
+            .iter()
+            .map(|stem| ClipStem {
+                name: stem.name.clone(),
+                track: stem.track,
+                start_ms: 0,
+                end_ms: final_duration,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let clip = Clip {
         id: new_id,
         path: final_path.to_string_lossy().to_string(),
-        file_name: format!("{stem}.mp4"),
-        title: stem,
+        file_name: format!("{name}.mp4"),
+        title: name,
         created_at: now_ms(),
         duration_ms: final_duration,
         size_bytes: size,
@@ -1240,6 +2096,7 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
         pinned: source.pinned,
         thumbnail,
         source: "edit".into(),
+        stems: copy_stems,
     };
     {
         let mut lib = shared.library.lock().unwrap_or_else(|e| e.into_inner());
@@ -1475,14 +2332,574 @@ mod tests {
     }
 
     #[test]
-    fn audio_filters_add_only_needed_stages() {
-        assert_eq!(audio_filters(1.0, "7.1(wide)", 1.0, 1.0), None);
+    fn kept_segments_keep_legacy_range_and_cut_pieces() {
+        let mut options = EditOptions::default();
+        options.start_ms = 4000;
+        options.end_ms = 2000;
+        assert!(kept_segments(&options, 10_000).is_err(), "end before start");
+        options.end_ms = 0;
+        assert_eq!(kept_segments(&options, 10_000).unwrap(), vec![(4000, 10_000)]);
+        options.end_ms = 6500;
+        assert_eq!(kept_segments(&options, 10_000).unwrap(), vec![(4000, 6500)]);
+        assert!(kept_segments(&options, 400).is_err(), "too short to edit");
+
+        // Explicit pieces are clamped, sorted, and tiny pieces are dropped.
+        options.segments = vec![
+            EditSegment { start_ms: 7000, end_ms: 12_000 },
+            EditSegment { start_ms: 500, end_ms: 520 },
+            EditSegment { start_ms: 1000, end_ms: 5000 },
+            EditSegment { start_ms: 3000, end_ms: 2500 },
+        ];
         assert_eq!(
-            audio_filters(1.5, "7.1(wide)", 1.0, 1.0).as_deref(),
-            Some("atempo=1.500")
+            kept_segments(&options, 10_000).unwrap(),
+            vec![(1000, 5000), (7000, 10_000)]
         );
-        let filter = audio_filters(2.0, "7.1(wide)", 0.8, 0.8).unwrap();
-        assert!(filter.starts_with("pan=stereo|"), "{filter}");
-        assert!(filter.ends_with(",atempo=2.000"), "{filter}");
+        // Pieces that overlap are refused instead of silently cut.
+        options.segments = vec![
+            EditSegment { start_ms: 0, end_ms: 3000 },
+            EditSegment { start_ms: 2500, end_ms: 5000 },
+        ];
+        assert!(kept_segments(&options, 10_000).is_err());
+        // Under half a second of kept video is refused.
+        options.segments = vec![EditSegment { start_ms: 100, end_ms: 350 }];
+        assert!(kept_segments(&options, 10_000).is_err());
+        options.segments = vec![EditSegment { start_ms: 100, end_ms: 110 }];
+        assert!(kept_segments(&options, 10_000).is_err());
+        let many: Vec<EditSegment> = (0..=MAX_SEGMENTS as u64)
+            .map(|index| EditSegment { start_ms: index * 100, end_ms: index * 100 + 60 })
+            .collect();
+        options.segments = many;
+        assert!(kept_segments(&options, 10_000).is_err(), "too many pieces");
+    }
+
+    #[test]
+    fn bleeps_clamp_merge_and_move_to_kept_time() {
+        let mut options = EditOptions::default();
+        options.bleeps = vec![
+            BleepRange { start_ms: 4000, end_ms: 2000 },
+            BleepRange { start_ms: 2000, end_ms: 3000 },
+            BleepRange { start_ms: 2800, end_ms: 3500 },
+            BleepRange { start_ms: 5500, end_ms: 6200 },
+            BleepRange { start_ms: 9000, end_ms: 20_000 },
+            BleepRange { start_ms: 5000, end_ms: 5040 },
+        ];
+        let merged = normalized_bleeps(&options, 10_000).unwrap();
+        assert_eq!(merged, vec![(2000, 3500), (5500, 6200), (9000, 10_000)]);
+
+        let kept = vec![(1000, 3000), (5000, 7000)];
+        let ranges = bleep_output_ranges(&merged, &kept);
+        assert_eq!(ranges, vec![(1.0, 2.0), (2.5, 3.2)]);
+
+        // A bleep that spans two touching pieces becomes one range.
+        let kept = vec![(0, 1000), (1000, 3000)];
+        assert_eq!(
+            bleep_output_ranges(&[(500, 2500)], &kept),
+            vec![(0.5, 2.5)]
+        );
+
+        let many: Vec<BleepRange> = (0..=MAX_BLEEPS as u64)
+            .map(|index| BleepRange {
+                start_ms: index * 300,
+                end_ms: index * 300 + 100,
+            })
+            .collect();
+        options.bleeps = many;
+        assert!(normalized_bleeps(&options, 10_000).is_err(), "too many bleeps");
+    }
+
+    #[test]
+    fn stem_gains_follow_clip_order_and_defaults() {
+        let stems = vec![
+            ClipStem { name: "Discord".into(), track: 1, start_ms: 0, end_ms: 0 },
+            ClipStem { name: "Browser".into(), track: 2, start_ms: 0, end_ms: 0 },
+            ClipStem { name: "Music".into(), track: 3, start_ms: 0, end_ms: 0 },
+        ];
+        let tracks = vec![
+            TrackGain { track: 2, gain: 0.4 },
+            TrackGain { track: 9, gain: 1.5 },
+            TrackGain { track: 1, gain: 5.0 },
+        ];
+        assert_eq!(stem_gains(&stems, &tracks), vec![(1, 2.0), (2, 0.4), (3, 1.0)]);
+        assert_eq!(stem_gains(&stems, &[]), vec![(1, 1.0), (2, 1.0), (3, 1.0)]);
+    }
+
+    #[test]
+    fn filtergraph_cuts_joins_and_adds_bleeps() {
+        let kept = vec![(1000, 2000), (3000, 4500)];
+        let audio = EditAudio::Legacy {
+            layout: "stereo",
+            gain_left: 1.0,
+            gain_right: 1.0,
+        };
+        let graph = edit_filtergraph(
+            &kept,
+            "crop=640:360:0:0",
+            2.0,
+            Some(&audio),
+            &[(0.25, 0.5)],
+        );
+        assert!(graph.bleep_input);
+        let expected = [
+            "[0:v:0]trim=start=0.000:end=1.000,setpts=PTS-STARTPTS[v0]",
+            "[0:v:0]trim=start=2.000:end=3.500,setpts=PTS-STARTPTS[v1]",
+            "[v0][v1]concat=n=2:v=1:a=0[vcat]",
+            "[vcat]crop=640:360:0:0,setpts=0.500000*PTS[vout]",
+            "[0:a:0]atrim=start=0.000:end=1.000,asetpts=PTS-STARTPTS[la0]",
+            "[0:a:0]atrim=start=2.000:end=3.500,asetpts=PTS-STARTPTS[la1]",
+            "[la0][la1]concat=n=2:v=0:a=1[lcat]",
+            "[lcat]pan=stereo|c0=0.99999*c0|c1=0.99999*c1[lmix]",
+            "[lmix]atrim=end=2.500,asetpts=PTS-STARTPTS[acap]",
+            "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt(between(t,0.2500,0.5000),0),1,0)':eval=frame[bleeptone]",
+            "[acap]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt(between(t,0.2500,0.5000),0),0,1)':eval=frame[mainmix]",
+            "[mainmix][bleeptone]amix=inputs=2:duration=first:normalize=0[premix]",
+            "[premix]atempo=2.000[aout]",
+        ];
+        assert_eq!(graph.filter, expected.join(";"));
+
+        // No audio and no bleeps: video chain only, bleep input not needed.
+        let graph = edit_filtergraph(&kept, "", 1.0, None, &[(0.25, 0.5)]);
+        assert!(!graph.bleep_input);
+        assert_eq!(
+            graph.filter,
+            [
+                "[0:v:0]trim=start=0.000:end=1.000,setpts=PTS-STARTPTS[v0]",
+                "[0:v:0]trim=start=2.000:end=3.500,setpts=PTS-STARTPTS[v1]",
+                "[v0][v1]concat=n=2:v=1:a=0[vcat]",
+                "[vcat]null[vout]",
+            ]
+            .join(";")
+        );
+    }
+
+    #[test]
+    fn stem_filtergraph_sums_tracks_and_keeps_zero_level() {
+        let kept = vec![(0, 2000)];
+        let levels = vec![(1, 0.5), (2, 0.0)];
+        let audio = EditAudio::Stems(&levels);
+        let graph = edit_filtergraph(&kept, "", 1.0, Some(&audio), &[]);
+        assert!(!graph.bleep_input);
+        let expected = [
+            "[0:v:0]trim=start=0.000:end=2.000,setpts=PTS-STARTPTS[v0]",
+            "[v0]null[vout]",
+            "[0:a:1]atrim=start=0.000:end=2.000,asetpts=PTS-STARTPTS[st0_0]",
+            "[st0_0]asplit=2[st0s][st0g]",
+            "[st0s]atrim=end=2.000,asetpts=PTS-STARTPTS,anull[stemout0]",
+            "[st0g]volume=0.5000[st0m]",
+            "[0:a:2]atrim=start=0.000:end=2.000,asetpts=PTS-STARTPTS[st1_0]",
+            "[st1_0]asplit=2[st1s][st1g]",
+            "[st1s]atrim=end=2.000,asetpts=PTS-STARTPTS,anull[stemout1]",
+            "[st1g]volume=0.0000[st1m]",
+            "[st0m][st1m]amix=inputs=2:normalize=0:duration=longest[smix]",
+            "[smix]atrim=end=2.000,asetpts=PTS-STARTPTS[acap]",
+            "[acap]anull[aout]",
+        ];
+        assert_eq!(graph.filter, expected.join(";"));
+
+        // One track is passed through with its level, no amix.
+        let levels = vec![(1, 1.25)];
+        let audio = EditAudio::Stems(&levels);
+        let graph = edit_filtergraph(
+            &[(0, 400)],
+            "",
+            1.0,
+            Some(&audio),
+            &[(0.1, 0.2)],
+        );
+        assert!(graph.bleep_input);
+        assert!(graph.filter.contains("[st0_0]asplit=2[st0s][st0g]"));
+        assert!(graph.filter.contains("[st0g]volume=1.2500[st0m]"));
+        assert!(graph.filter.contains(
+            "[st0s]atrim=end=0.400,asetpts=PTS-STARTPTS,volume=volume='if(gt(between(t,0.1000,0.2000),0),0,1)':eval=frame[stemout0]"
+        ));
+        assert!(graph.filter.contains("[smix]atrim=end=0.400,asetpts=PTS-STARTPTS[acap]"));
+        assert!(graph.filter.contains(
+            "[acap]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt(between(t,0.1000,0.2000),0),0,1)':eval=frame[mainmix]"
+        ));
+        assert!(graph.filter.ends_with("[mainmix][bleeptone]amix=inputs=2:duration=first:normalize=0[premix];[premix]anull[aout]"));
+
+        // Gapped pieces at 2x: the stored track gets the same cuts, gate, and speed.
+        let levels = vec![(1, 1.0), (2, 0.5)];
+        let audio = EditAudio::Stems(&levels);
+        let graph = edit_filtergraph(
+            &[(0, 1000), (2000, 3000)],
+            "",
+            2.0,
+            Some(&audio),
+            &[(0.2, 0.4)],
+        );
+        let expected = [
+            "[0:a:1]atrim=start=0.000:end=1.000,asetpts=PTS-STARTPTS[st0_0]",
+            "[0:a:1]atrim=start=2.000:end=3.000,asetpts=PTS-STARTPTS[st0_1]",
+            "[st0_0][st0_1]concat=n=2:v=0:a=1[st0c]",
+            "[st0c]asplit=2[st0s][st0g]",
+            "[st0s]atrim=end=2.000,asetpts=PTS-STARTPTS,volume=volume='if(gt(between(t,0.2000,0.4000),0),0,1)':eval=frame,atempo=2.000[stemout0]",
+            "[st0g]volume=1.0000[st0m]",
+            "[0:a:2]atrim=start=0.000:end=1.000,asetpts=PTS-STARTPTS[st1_0]",
+            "[0:a:2]atrim=start=2.000:end=3.000,asetpts=PTS-STARTPTS[st1_1]",
+            "[st1_0][st1_1]concat=n=2:v=0:a=1[st1c]",
+            "[st1c]asplit=2[st1s][st1g]",
+            "[st1s]atrim=end=2.000,asetpts=PTS-STARTPTS,volume=volume='if(gt(between(t,0.2000,0.4000),0),0,1)':eval=frame,atempo=2.000[stemout1]",
+            "[st1g]volume=0.5000[st1m]",
+            "[st0m][st1m]amix=inputs=2:normalize=0:duration=longest[smix]",
+            "[smix]atrim=end=2.000,asetpts=PTS-STARTPTS[acap]",
+            "[acap]aformat=sample_rates=48000:channel_layouts=stereo,volume=volume='if(gt(between(t,0.2000,0.4000),0),0,1)':eval=frame[mainmix]",
+            "[mainmix][bleeptone]amix=inputs=2:duration=first:normalize=0[premix]",
+            "[premix]atempo=2.000[aout]",
+        ];
+        for line in expected {
+            assert!(graph.filter.contains(line), "missing filter: {line}");
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("glint-clips-test-{name}-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stem_frame(value: i16) -> [u8; 4] {
+        let mut frame = [0u8; 4];
+        frame[..2].copy_from_slice(&value.to_le_bytes());
+        frame[2..].copy_from_slice(&value.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn window_raw_cuts_chunks_and_pads_gaps_with_silence() {
+        let dir = temp_dir("window");
+        // Chunk 1 holds frames 48000..96000 with value = half the local frame index.
+        let mut chunk = Vec::with_capacity(48_000 * 4);
+        for index in 0..48_000i32 {
+            chunk.extend_from_slice(&stem_frame((index / 2) as i16));
+        }
+        fs::write(dir.join("000001.raw"), &chunk).unwrap();
+        // Chunk 3 is a partial second (only 100 frames written so far).
+        let mut tail = Vec::with_capacity(100 * 4);
+        for _ in 0..100 {
+            tail.extend_from_slice(&stem_frame(1234));
+        }
+        fs::write(dir.join("000003.raw"), &tail).unwrap();
+
+        // 1.5 s .. 2.25 s: second half of chunk 1, then silence for chunk 2.
+        let bytes = window_raw(&dir, 1.5, 2.25);
+        assert_eq!(bytes.len(), 36_000 * 4);
+        assert_eq!(&bytes[..4], &stem_frame(12_000));
+        assert_eq!(&bytes[23_999 * 4..24_000 * 4], &stem_frame(23_999));
+        assert_eq!(&bytes[24_000 * 4..24_001 * 4], &[0u8; 4]);
+        assert_eq!(&bytes[35_999 * 4..], &[0u8; 4]);
+
+        // 2.5 s .. 3.5 s: chunk 2 is missing, chunk 3 starts at 3.0 s.
+        let bytes = window_raw(&dir, 2.5, 3.5);
+        assert_eq!(bytes.len(), 48_000 * 4);
+        assert_eq!(&bytes[23_999 * 4..24_000 * 4], &[0u8; 4]);
+        assert_eq!(&bytes[24_000 * 4..24_001 * 4], &stem_frame(1234));
+        assert_eq!(&bytes[24_099 * 4..24_100 * 4], &stem_frame(1234));
+        assert_eq!(&bytes[24_100 * 4..24_101 * 4], &[0u8; 4]);
+        assert_eq!(peak_u16(&bytes), 1234);
+
+        // No chunk files at all: all silence of the right length.
+        let empty = temp_dir("window-empty");
+        let bytes = window_raw(&empty, 0.0, 0.5);
+        assert_eq!(bytes.len(), 24_000 * 4);
+        assert_eq!(peak_u16(&bytes), 0);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn stem_events_read_start_and_stop_lines() {
+        let dir = temp_dir("events");
+        let log = dir.join("events.log");
+        fs::write(
+            &log,
+            "start\t1\t0.500\tDiscord\nstart\t0\t0.500\tMicrophone\nstart\t1\t1.000\tDuplicate\nstop\t0\t5.250\nstop\t1\t4.000\nstart\t2\t1.000\tNo stop\nstop\t9\t3.000\ngarbage\nstop\tx\t1.0\n",
+        )
+        .unwrap();
+        let events = read_stem_events(&log);
+        assert_eq!(
+            events,
+            vec![
+                StemEvent { id: 0, name: "Microphone".into(), start: 0.5, end: 5.25 },
+                StemEvent { id: 1, name: "Discord".into(), start: 0.5, end: 4.0 },
+            ]
+        );
+        assert!(read_stem_events(&dir.join("missing.log")).is_empty());
+
+        // Stems from the classic desktop/mic fallback are never attached as
+        // app tracks.
+        let part = dir.join("clip.part.mp4");
+        fs::write(&part, b"x").unwrap();
+        for mode in [None, Some("mix")] {
+            let run = temp_dir(&format!("attach-{}", mode.unwrap_or("none")));
+            fs::create_dir_all(run.join(STEM_DIR)).unwrap();
+            if let Some(mode) = mode {
+                fs::write(run.join(STEM_DIR).join(STEM_MODE_FILE), mode).unwrap();
+            }
+            let attached = attach_app_stems("ffmpeg-missing", &run, &part, 0.0, 1.0).unwrap();
+            assert!(attached.is_none());
+            let _ = fs::remove_dir_all(&run);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn goertzel(samples: &[i16], rate: f64, freq: f64) -> f64 {
+        let n = samples.len() as f64;
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (i, &s) in samples.iter().enumerate() {
+            let ang = 2.0 * std::f64::consts::PI * freq * i as f64 / rate;
+            re += s as f64 * ang.cos();
+            im -= s as f64 * ang.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / n
+    }
+
+    fn decode_mono(ffmpeg: &Path, file: &Path, stream: usize) -> Vec<i16> {
+        let out = hidden_command(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(file)
+            .args([
+                "-map",
+                &format!("0:a:{stream}"),
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "decode a:{stream} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| i16::from_le_bytes(*p))
+            .collect()
+    }
+
+    fn run_graphed(
+        ffmpeg: &Path,
+        src: &Path,
+        out_path: &Path,
+        kept: &[(u64, u64)],
+        speed: f64,
+        audio: &EditAudio,
+        bleeps: &[(f64, f64)],
+    ) {
+        let graph = edit_filtergraph(kept, "", speed, Some(audio), bleeps);
+        let base_ms = kept[0].0;
+        let span_ms = kept.last().unwrap().1 - base_ms;
+        let kept_ms: u64 = kept.iter().map(|(a, b)| b - a).sum();
+        let mut cmd = hidden_command(ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            &format!("{:.3}", base_ms as f64 / 1000.0),
+            "-t",
+            &format!("{:.3}", span_ms as f64 / 1000.0),
+            "-i",
+        ])
+        .arg(src);
+        if graph.bleep_input {
+            cmd.args(bleep_input_args(kept_ms as f64 / 1000.0));
+        }
+        cmd.args(["-filter_complex", &graph.filter, "-map", "[vout]", "-map", "[aout]"]);
+        if let EditAudio::Stems(levels) = audio {
+            for i in 0..levels.len() {
+                cmd.args(["-map", &format!("[stemout{i}]")]);
+            }
+        }
+        cmd.args([
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-b:a:0", "192k", "-movflags", "+faststart",
+            "-avoid_negative_ts", "make_zero",
+        ])
+        .arg(out_path);
+        let res = cmd.output().unwrap();
+        assert!(
+            res.status.success(),
+            "graph run failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    #[test]
+    fn e2e_stems_speed_gap_bleep_and_legacy_bleep() {
+        let ffmpeg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("bin")
+            .join("ffmpeg.exe");
+        if !ffmpeg.is_file() {
+            eprintln!("skipped: bundled ffmpeg not found");
+            return;
+        }
+        let dir = temp_dir("e2e");
+        let src = dir.join("src.mp4");
+        let gen = hidden_command(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=48000:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=900:sample_rate=48000:duration=4",
+                "-filter_complex", "[1:a]aformat=channel_layouts=stereo[a0];[2:a]aformat=channel_layouts=stereo[a1];[3:a]aformat=channel_layouts=stereo[a2]",
+                "-map", "0:v", "-map", "[a0]", "-map", "[a1]", "-map", "[a2]",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+            ])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(gen.status.success(), "gen failed: {}", String::from_utf8_lossy(&gen.stderr));
+
+        // Stems edit: pieces (0-1s)+(2-3s), 2x speed, bleep 0-0.5s kept time,
+        // Discord at 100%, YouTube muted.
+        let levels = vec![(1, 1.0), (2, 0.0)];
+        let out = dir.join("stems.mp4");
+        run_graphed(&ffmpeg, &src, &out, &[(0, 1000), (2000, 3000)], 2.0, &EditAudio::Stems(&levels), &[(0.0, 0.5)]);
+        let mix = decode_mono(&ffmpeg, &out, 0);
+        let discord = decode_mono(&ffmpeg, &out, 1);
+        let youtube = decode_mono(&ffmpeg, &out, 2);
+        let dur = |v: &[i16]| v.len() as f64 / 48000.0;
+        for v in [&mix, &discord, &youtube] {
+            assert!((dur(v) - 1.0).abs() < 0.06, "stream duration {:.3}, expected 1.0", dur(v));
+        }
+        let win = |v: &[i16], a: f64, b: f64| -> Vec<i16> {
+            let s = ((a * 48000.0) as usize).min(v.len());
+            let e = ((b * 48000.0) as usize).min(v.len());
+            v[s..e].to_vec()
+        };
+        // Mix in the bleep window: original tones gone, 1 kHz tone present.
+        let m_bleep = win(&mix, 0.04, 0.18);
+        let (b300, b1000) = (goertzel(&m_bleep, 48000.0, 300.0), goertzel(&m_bleep, 48000.0, 1000.0));
+        assert!(b300 < 150.0, "mix 300 Hz under bleep: {b300:.0}");
+        assert!(b1000 > 1500.0, "mix bleep tone: {b1000:.0}");
+        // Mix after the bleep: Discord 300 Hz only (500 master and 900 muted are absent).
+        let m_plain = win(&mix, 0.30, 0.48);
+        let (p300, p500, p900, p1000) = (
+            goertzel(&m_plain, 48000.0, 300.0),
+            goertzel(&m_plain, 48000.0, 500.0),
+            goertzel(&m_plain, 48000.0, 900.0),
+            goertzel(&m_plain, 48000.0, 1000.0),
+        );
+        assert!(p300 > 1500.0, "mix 300 Hz after bleep: {p300:.0}");
+        assert!(p500 < 150.0, "mix 500 Hz: {p500:.0}");
+        assert!(p900 < 150.0, "mix 900 Hz: {p900:.0}");
+        assert!(p1000 < 150.0, "mix 1 kHz after bleep: {p1000:.0}");
+        // Stored Discord track: present after the bleep, silent under it.
+        let d300 = goertzel(&win(&discord, 0.30, 0.48), 48000.0, 300.0);
+        let db300 = goertzel(&win(&discord, 0.04, 0.18), 48000.0, 300.0);
+        assert!(d300 > 1500.0, "discord stem 300 Hz: {d300:.0}");
+        assert!(db300 < 150.0, "discord stem under bleep: {db300:.0}");
+        // Stored YouTube track: kept at its own level, bleeped, absent from the mix.
+        let y900 = goertzel(&win(&youtube, 0.30, 0.48), 48000.0, 900.0);
+        let yb900 = goertzel(&win(&youtube, 0.04, 0.18), 48000.0, 900.0);
+        assert!(y900 > 1500.0, "youtube stem 900 Hz: {y900:.0}");
+        assert!(yb900 < 150.0, "youtube stem under bleep: {yb900:.0}");
+        // Second kept piece still carries the Discord tone (cut join did not drift).
+        let late = goertzel(&win(&discord, 0.6, 0.95), 48000.0, 300.0);
+        assert!(late > 1500.0, "discord stem in second piece: {late:.0}");
+
+        // Legacy edit: same pieces at 1x speed, bleep 0.2-0.4s kept time.
+        let out2 = dir.join("legacy.mp4");
+        let legacy = EditAudio::Legacy { layout: "stereo", gain_left: 1.0, gain_right: 1.0 };
+        run_graphed(&ffmpeg, &src, &out2, &[(0, 1000), (2000, 3000)], 1.0, &legacy, &[(0.2, 0.4)]);
+        let a = decode_mono(&ffmpeg, &out2, 0);
+        assert!((dur(&a) - 2.0).abs() < 0.06, "legacy duration {:.3}", dur(&a));
+        let l500 = goertzel(&win(&a, 0.24, 0.36), 48000.0, 500.0);
+        let l1000 = goertzel(&win(&a, 0.24, 0.36), 48000.0, 1000.0);
+        assert!(l500 < 150.0, "legacy 500 Hz under bleep: {l500:.0}");
+        assert!(l1000 > 1500.0, "legacy bleep tone: {l1000:.0}");
+        let l_plain = win(&a, 1.2, 1.6);
+        assert!(goertzel(&l_plain, 48000.0, 500.0) > 1500.0);
+        assert!(goertzel(&l_plain, 48000.0, 1000.0) < 150.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_problem_catches_stretched_and_low_rate_clips() {
+        let probe = |duration_ms: u64, fps: f64| MediaProbe {
+            duration_ms,
+            fps,
+            ..Default::default()
+        };
+        // A normal 30 s export at 60 fps.
+        assert_eq!(export_problem(&probe(29_900, 60.0), 30.0, 60), None);
+        // Within the tolerance: a little over is fine.
+        assert_eq!(export_problem(&probe(31_000, 59.94), 30.0, 60), None);
+        // The broken clip from the field: 223 s at 8 fps for a 30 s save.
+        assert!(export_problem(&probe(223_000, 60.0), 30.0, 60).is_some());
+        assert!(export_problem(&probe(30_000, 8.07), 30.0, 60).is_some());
+        // Too short: most of the clip is missing.
+        assert!(export_problem(&probe(20_000, 60.0), 30.0, 60).is_some());
+    }
+
+    #[test]
+    fn save_uses_closed_segments_when_no_new_segment_closes() {
+        let seg = |end: f64| Segment {
+            file: "seg-00001.mkv".into(),
+            start: end - 1.0,
+            end,
+        };
+        // A still screen: the list never grows past the press, so after a short
+        // wait the newest closed segments are used instead of failing the save.
+        let closed = vec![seg(9.0), seg(10.0)];
+        let got = wait_for_segments(
+            || closed.clone(),
+            || false,
+            10.0,
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+        )
+        .expect("closed segments are used");
+        assert_eq!(got.len(), 2);
+        // A healthy ring: the next segment closes and the wait returns at once.
+        let mut polls = 0;
+        let got = wait_for_segments(
+            || {
+                polls += 1;
+                if polls < 2 {
+                    vec![seg(10.0)]
+                } else {
+                    vec![seg(10.0), seg(11.0)]
+                }
+            },
+            || false,
+            10.0,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .expect("new segment is picked up");
+        assert_eq!(got.len(), 2);
+        // A ring with no closed segment yet still reports that there is nothing.
+        let err = wait_for_segments(
+            Vec::new,
+            || false,
+            0.0,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        )
+        .expect_err("nothing to save");
+        assert!(err.contains("no finished footage"));
+        // Closing the app stops the wait.
+        let err = wait_for_segments(
+            || vec![seg(10.0)],
+            || true,
+            10.0,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .expect_err("quitting");
+        assert!(err.contains("closing"));
     }
 }

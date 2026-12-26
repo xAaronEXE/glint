@@ -24,16 +24,16 @@ An open-source, local-first instant replay recorder that feels like a polished c
 
 ## Operating Context
 
-Runs in the Windows system tray on Windows 10/11. The user plays a game or works on the desktop, then presses F8 (or another chosen key) to save a clip. Clips land in a local folder, are listed in a library with preview, a clip editor, pin, rename, and delete tools, and are managed by a storage cap. Updates arrive from GitHub Releases through a chosen Stable or Beta channel; a small sidebar dot turns light green when Glint is current and yellow when a new release is ready. Updates replace the old version in place instead of leaving old build files behind.
+Runs in the Windows system tray on Windows 10/11. The user plays a game or works on the desktop, then presses F8 (or another chosen key) to save a clip. Clips land in a local folder, are listed in a library with preview, a hover card menu (edit, pin, rename, copy path, show in folder, delete), a clip editor, pin, rename, and delete tools, and are managed by a storage cap. Updates arrive from GitHub Releases through a chosen Stable or Beta channel; a small sidebar dot turns light green when Glint is current and yellow when a new release is ready. Updates replace the old version in place instead of leaving old build files behind.
 
 ## Capabilities and Constraints
 
 - Rolling ring buffer on local disk. No cloud service, no account, and no footage uploads. Network use is limited to GitHub update checks and optional update downloads.
 - Desktop Duplication capture with NVENC, AMF, or Quick Sync; GDI fallback; software encoding as a last resort. Automatic fallback and recovery when an encoder or capture path fails.
-- Native WASAPI loopback for desktop audio and WASAPI capture for a microphone, mixed directly into the encoder through a local pipe. No virtual audio cable.
+- Native WASAPI loopback for desktop audio and WASAPI capture for a microphone, mixed directly into the encoder through a local pipe. No virtual audio cable. With **Per-app audio tracks** on, Windows process loopback also captures each app that plays sound (up to six) and the microphone as separate stems on the same clock; saved clips keep them as extra AAC tracks.
 - Configurable display, frame rate, resolution, bitrate, codec, encoder, cursor, clip length, replay length, hotkeys, save folder, storage cap, startup behavior, appearance, and update channel.
 - One global save hotkey plus an optional toggle-buffer hotkey. Tray controls for show, save, toggle, and quit.
-- Library: search, sort, preview, clip editor (range with draggable timeline handles, frame crop, speed, look, mute, volume, left/right channel levels; saves a new copy and keeps the original), pin, rename, reveal in Explorer, copy path, delete. Pinned clips are never auto-deleted.
+- Library: search, sort, preview, clip editor and card menu. The editor cuts the timeline into pieces (split at the playhead, delete piece, up to 32 pieces), adds bleeps over pieces, sets frame crop, speed, and look, and controls audio: mute, volume and left/right channel levels on clips without app tracks, or a per-app mixer with a volume slider (0–200%) and mute button for each track on clips with app tracks. It saves a new copy and keeps the original. The card menu (three-dot button on hover or right-click) has edit, pin, rename, copy path, show in folder, and delete. Pinned clips are never auto-deleted.
 - Bundled FFmpeg engine in release installers. First-run source builds may use a system FFmpeg on PATH or `GLINT_FFMPEG`.
 - Windows-only. GitHub repository: https://github.com/xAaronEXE/glint. License: MIT (the bundled FFmpeg binary keeps its own license).
 

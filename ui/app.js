@@ -29,7 +29,7 @@
   const DEFAULTS = {
     bufferSeconds: 120, clipSeconds: 30, fps: 60, bitrateMbps: 16, codec: 'h264', encoder: 'auto',
     resolution: 'native', displayIndex: 0, drawCursor: true, captureBackend: 'auto',
-    systemAudio: true, systemAudioDevice: '', systemAudioGain: 1, micEnabled: false, micDevice: '', micGain: 1,
+    systemAudio: true, systemAudioDevice: '', systemAudioGain: 1, micEnabled: false, micDevice: '', micGain: 1, appMixer: true,
     saveHotkey: 'F8', toggleHotkey: '', saveFolder: '', storageCapEnabled: true, storageCapGb: 25,
     autoStart: false, startMinimized: false, startBufferOnLaunch: true, autoRecover: true,
     notifyOnSave: true, soundOnSave: true, openFolderAfterSave: false,
@@ -44,7 +44,14 @@
     hotkeyTarget: null, hotkeyHintTimer: 0, savingCount: 0, saveBusy: false, lastClipFailureAt: 0,
     updateUi: { checking: false, error: null, progress: null, installing: false },
     lastUpdateCheckAt: 0, notifiedUpdateVersion: '', updateRequest: 0, updateChannelBusy: false,
-    edit: { clipId: null, start: 0, end: 0, duration: 0, busy: false, aspect: 'original', speed: 1, muted: false, look: 'original', volume: 1, left: 1, right: 1, previewTime: 0, playing: false, timer: 0, width: 0, height: 0 },
+    edit: {
+      clipId: null, duration: 0, busy: false, aspect: 'original', speed: 1, muted: false, look: 'original',
+      volume: 1, left: 1, right: 1, previewTime: 0, playing: false, timer: 0, width: 0, height: 0,
+      pieces: [], selectedPiece: 0, pieceSeq: 0, playPieceId: 0, mockAt: 0,
+      bleeps: [], bleepSeq: 0,
+      stems: [], tracks: {}, lastGains: {}, stemToken: 0,
+    },
+    cardMenuId: null, cardMenuAnchor: null,
     renameClipId: null, renameBusy: false,
     confirmResolver: null, diagnostics: null, diagnosticsLoadedFor: 0,
     statusInFlight: false, diskInFlight: false, booted: false,
@@ -412,6 +419,7 @@
     renderDeviceSelects();
     $('#set-system-audio').checked = !!cfg.systemAudio;
     $('#set-mic-enabled').checked = !!cfg.micEnabled;
+    $('#set-app-mixer').checked = cfg.appMixer !== false;
     $('#set-render-device').disabled = !cfg.systemAudio;
     $('#set-system-gain').disabled = !cfg.systemAudio;
     $('#set-mic-device').disabled = !cfg.micEnabled;
@@ -425,7 +433,8 @@
     const mix = [];
     if (cfg.systemAudio) mix.push(`desktop audio at ${sysPct}%`);
     if (cfg.micEnabled) mix.push(`microphone at ${micPct}%`);
-    setText($('#audio-live-note'), (mix.length ? `Current mix: ${mix.join(' and ')}.` : 'No audio will be recorded. Turn on desktop audio or the microphone above.') + ' Audio is encoded locally as AAC and never uploaded.');
+    const tracksNote = cfg.appMixer !== false && mix.length ? ' Per-app tracks are on: clips also keep each app on its own track.' : '';
+    setText($('#audio-live-note'), (mix.length ? `Current mix: ${mix.join(' and ')}.` : 'No audio will be recorded. Turn on desktop audio or the microphone above.') + tracksNote + ' Audio stays on this PC and is never uploaded.');
 
     // Clipping
     setRange($('#set-clip-seconds'), cfg.clipSeconds);
@@ -525,10 +534,14 @@
 
   function renderSaveButton(st) {
     const cfg = state.cfg;
-    const live = st && st.phase === 'live';
+    const phase = st ? st.phase : 'off';
+    const live = phase === 'live';
+    // A kept ring (after a failure or during a reconnect) can still be saved.
+    const kept = !!(st && st.keptRing && (phase === 'recovering' || phase === 'error'));
+    const canSave = live || kept;
     const saving = state.savingCount > 0 || state.saveBusy;
     const btn = $('#save-clip');
-    const disabled = !live || saving;
+    const disabled = !canSave || saving;
     btn.disabled = disabled;
     btn.setAttribute('aria-busy', saving ? 'true' : 'false');
     setHTML($('.save-icon', btn), saving ? '<span class="spinner"></span>' : icon('save'));
@@ -540,11 +553,12 @@
       setText($('#save-main-label'), `Save last ${cfg.clipSeconds} seconds`);
       if (live) {
         setText($('#save-sub-label'), `MP4 · about ${formatBytes(clipSize)} · saves in 1–2 s`);
+      } else if (kept) {
+        setText($('#save-sub-label'), `MP4 · about ${formatBytes(clipSize)} · from the last ring`);
       } else {
-        const phase = st ? st.phase : 'off';
         setText($('#save-sub-label'), phase === 'starting' || phase === 'recovering'
           ? 'Available as soon as the buffer is live'
-          : phase === 'error' ? 'Start the buffer to save clips' : 'Start the buffer to save clips');
+          : 'Start the buffer to save clips');
       }
     }
     setText($('#save-hotkey'), formatAccel(cfg.saveHotkey));
@@ -687,6 +701,7 @@
     const haystack = [
       clipDisplayTitle(clip), clip.fileName, clip.title, formatDate(clip.createdAt), `${clip.width} × ${clip.height}`, `${clip.width}x${clip.height}`,
       clip.codec, clip.source === 'edit' ? 'edited copy' : clip.source === 'trim' ? 'trimmed copy' : 'instant replay',
+      clip.stems && clip.stems.length ? `app tracks mixer ${clip.stems.map((stem) => stem.name).join(' ')}` : '',
     ].join(' ').toLowerCase();
     return query.split(/\s+/).filter(Boolean).every((part) => haystack.includes(part));
   }
@@ -700,13 +715,18 @@
     const thumb = clip.thumbnail
       ? `<img class="clip-thumb-img" src="${esc(mediaUrl(clip.thumbnail))}" alt="" loading="lazy" draggable="false">`
       : thumbFallbackHTML('Clip saved');
-    return `<button class="clip-card" type="button" data-clip-id="${esc(clip.id)}" aria-label="Open ${esc(title)}. ${esc(clipMetaLine(clip))}">
-      <span class="clip-thumb">${thumb}<span class="duration-chip">${esc(formatDuration(clip.durationMs))}</span>${clip.pinned ? `<span class="pin-chip">${icon('pin')}Pinned</span>` : ''}</span>
-      <span class="clip-body">
-        <span class="clip-title">${esc(title)}</span>
-        <span class="clip-meta"><span>${esc(formatDate(clip.createdAt))}</span><span class="sep">·</span><span>${esc(formatDuration(clip.durationMs))}</span><span class="sep">·</span><span>${esc(formatBytes(clip.sizeBytes))}</span></span>
-      </span>
-    </button>`;
+    const trackCount = Array.isArray(clip.stems) ? clip.stems.length : 0;
+    const tracksMeta = trackCount ? `<span class="sep">·</span><span>${trackCount} app track${trackCount === 1 ? '' : 's'}</span>` : '';
+    return `<div class="clip-card" data-clip-id="${esc(clip.id)}">
+      <button class="clip-card-main" type="button" data-clip-id="${esc(clip.id)}" aria-label="Open ${esc(title)}. ${esc(clipMetaLine(clip))}">
+        <span class="clip-thumb">${thumb}<span class="duration-chip">${esc(formatDuration(clip.durationMs))}</span>${clip.pinned ? `<span class="pin-chip">${icon('pin')}Pinned</span>` : ''}</span>
+        <span class="clip-body">
+          <span class="clip-title">${esc(title)}</span>
+          <span class="clip-meta"><span>${esc(formatDate(clip.createdAt))}</span><span class="sep">·</span><span>${esc(formatDuration(clip.durationMs))}</span><span class="sep">·</span><span>${esc(formatBytes(clip.sizeBytes))}</span>${tracksMeta}</span>
+        </span>
+      </button>
+      <button class="clip-card-menu-btn" type="button" data-clip-menu="${esc(clip.id)}" aria-label="More actions for ${esc(title)}" aria-haspopup="menu" aria-expanded="false" title="More actions">${icon('more')}</button>
+    </div>`;
   }
 
   function recentEmptyHTML() {
@@ -720,6 +740,7 @@
 
   function renderLibrary() {
     if (!state.cfg) return;
+    closeCardMenu();
     const total = state.library.length;
     const librarySub = $('#library-sub');
     const navCount = $('#nav-count');
@@ -774,6 +795,94 @@
     if (index >= 0) state.library.splice(index, 1, clip);
     else state.library.unshift(clip);
     renderLibrary();
+  }
+
+  /* ---------- Card actions menu ---------- */
+
+  function closeCardMenu(refocus) {
+    const menu = $('#clip-menu');
+    if (!menu || menu.hidden) return;
+    menu.hidden = true;
+    const anchor = state.cardMenuAnchor;
+    if (anchor) anchor.setAttribute('aria-expanded', 'false');
+    if (refocus && anchor && anchor.isConnected) { try { anchor.focus({ preventScroll: true }); } catch (_) { /* ignore */ } }
+    state.cardMenuId = null;
+    state.cardMenuAnchor = null;
+  }
+
+  function openCardMenu(id, anchor) {
+    const clip = state.library.find((item) => item.id === id);
+    const menu = $('#clip-menu');
+    if (!clip || !menu || !anchor) return;
+    if (state.cardMenuId === id && !menu.hidden) { closeCardMenu(true); return; }
+    if (state.cardMenuAnchor) state.cardMenuAnchor.setAttribute('aria-expanded', 'false');
+    state.cardMenuId = id;
+    state.cardMenuAnchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    setText($('#clip-menu-pin-label'), clip.pinned ? 'Unpin clip' : 'Pin clip');
+    menu.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const box = menu.getBoundingClientRect();
+    const left = clamp(rect.right - box.width, 8, Math.max(8, window.innerWidth - box.width - 8));
+    let top = rect.bottom + 6;
+    if (top + box.height > window.innerHeight - 8) top = Math.max(8, rect.top - box.height - 6);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    const first = $('.clip-menu-item', menu);
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  async function runCardAction(action) {
+    const clip = state.library.find((item) => item.id === state.cardMenuId);
+    if (!clip) { closeCardMenu(); return; }
+    const id = clip.id;
+    closeCardMenu();
+    if (action === 'edit') openClipDialog(id);
+    else if (action === 'pin') await setClipPinned(id, !clip.pinned);
+    else if (action === 'rename') openRenameDialog(id);
+    else if (action === 'copy') await copyClipPath(clip);
+    else if (action === 'reveal') await revealClip(clip);
+    else if (action === 'delete') await deleteClipById(id);
+  }
+
+  async function setClipPinned(id, next) {
+    try {
+      const lib = await invoke('set_pinned', { id, pinned: next });
+      applyLibrary(lib);
+      refreshViewerChrome();
+      toast(next ? 'Clip pinned' : 'Clip unpinned', next ? 'Glint will never remove this clip automatically.' : 'The storage limit can remove this clip when it needs space.', 'info');
+    } catch (error) { toast('Could not change the pin', errorMessage(error), 'error'); }
+  }
+
+  async function copyClipPath(clip) {
+    const ok = await copyText(clip.path);
+    if (!ok) { toast('Could not copy the path', 'Select the clip in File Explorer to copy it there.', 'error'); return false; }
+    toast('Path copied', `${clip.fileName} is on your clipboard.`, 'info');
+    return true;
+  }
+
+  async function revealClip(clip) {
+    if (!IS_TAURI) { toast('Browser preview', 'The real app opens File Explorer here.', 'info'); return; }
+    try { await invoke('reveal_clip', { id: clip.id }); }
+    catch (error) { toast('Could not open the folder', errorMessage(error), 'error'); }
+  }
+
+  async function deleteClipById(id) {
+    const clip = state.library.find((item) => item.id === id);
+    if (!clip) return;
+    const ok = await confirmAction({
+      title: 'Delete this clip?',
+      text: `"${clip.fileName}" will be removed from disk and from your library. This cannot be undone.`,
+      okLabel: 'Delete clip',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const lib = await invoke('delete_clip', { id });
+      if (state.selectedClipId === id) { state.selectedClipId = null; closeClipDialog(); }
+      applyLibrary(lib);
+      toast('Clip deleted', `${clip.fileName} was removed from your library.`, 'info');
+    } catch (error) { toast('Clip not deleted', errorMessage(error), 'error'); }
   }
 
   /* ---------- Events ---------- */
@@ -928,8 +1037,10 @@
   /* ---------- Studio actions ---------- */
 
   async function triggerSave() {
-    if (!state.status || state.status.phase !== 'live') {
-      if (state.status && state.status.phase !== 'live' && state.status.phase !== 'starting' && state.status.phase !== 'recovering') {
+    const st = state.status;
+    const canSave = !!st && (st.phase === 'live' || (st.keptRing && (st.phase === 'recovering' || st.phase === 'error')));
+    if (!canSave) {
+      if (st && st.phase !== 'starting' && st.phase !== 'recovering') {
         toast('The buffer is not running', 'Start the buffer first, then save your clip.', 'info');
       }
       return;
@@ -1099,6 +1210,11 @@
         setEditBound(key === 'i' ? 'start' : 'end');
         return;
       }
+      if (!typing && key === 's') {
+        event.preventDefault();
+        splitPieceAtPlayhead();
+        return;
+      }
     }
     if (!IS_TAURI) {
       const typing = event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
@@ -1176,13 +1292,25 @@
     // Editor state for this clip
     const duration = Math.max(1, Number(clip.durationMs) || 1000);
     if (state.edit.timer) clearInterval(state.edit.timer);
+    teardownStemAudio();
+    const stems = Array.isArray(clip.stems)
+      ? clip.stems.map((stem) => ({ track: Number(stem.track) || 0, name: String(stem.name || `Track ${stem.track}`), path: '' }))
+      : [];
+    const tracks = {};
+    const lastGains = {};
+    for (const stem of stems) { tracks[stem.track] = 1; lastGains[stem.track] = 1; }
     state.edit = {
-      clipId: clip.id, start: 0, end: duration, duration, busy: false,
+      clipId: clip.id, duration, busy: false,
       aspect: 'original', speed: 1, muted: false, look: 'original',
       volume: 1, left: 1, right: 1,
-      previewTime: 0, playing: false, timer: 0,
+      previewTime: 0, playing: false, timer: 0, playPieceId: 1, mockAt: 0,
       width: Number(clip.width) || 0, height: Number(clip.height) || 0,
+      pieces: [{ id: 1, start: 0, end: duration }], selectedPiece: 1, pieceSeq: 1,
+      bleeps: [], bleepSeq: 0,
+      stems, tracks, lastGains, stemToken: 0,
     };
+    renderTrackRows();
+    if (stems.length && IS_TAURI) loadStemPreviews(clip.id);
 
     // Reset copy feedback
     const copyLabel = $('#clip-copy-label');
@@ -1217,7 +1345,11 @@
   const EDIT_LOOK_LABELS = { original: 'Original', vivid: 'Vivid', warm: 'Warm', cool: 'Cool', mono: 'Mono' };
   const EDIT_ASPECT_RATIOS = { '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '4:5': 4 / 5 };
   const EDIT_MIN_RANGE_MS = 500;
-  const editorAudio = { ctx: null, gainL: null, gainR: null, failed: false };
+  const EDIT_MIN_PIECE_MS = 100;
+  const EDIT_MAX_PIECES = 32;
+  const EDIT_MAX_BLEEPS = 16;
+  const editorAudio = { ctx: null, gainL: null, gainR: null, bleepGain: null, failed: false };
+  const stemAudio = { ctx: null, gains: {}, osc: null, bleepGain: null, failed: false };
 
   // Output gains for the preview. These match the pan filter in clips.rs.
   function editorGains() {
@@ -1229,8 +1361,22 @@
     ];
   }
 
-  // Routes the preview through Web Audio so the left and right trims are audible.
-  // Built on play (a user click), which lets the audio context run.
+  function isStemEdit() {
+    return Array.isArray(state.edit.stems) && state.edit.stems.length > 0;
+  }
+
+  function stemGainValue(track) {
+    const gain = Number(state.edit.tracks[track]);
+    return Number.isFinite(gain) ? clamp(gain, 0, 2) : 1;
+  }
+
+  function stemAudios() {
+    return $$('#stem-audios audio[data-track]');
+  }
+
+  // Routes the preview through Web Audio so the left and right trims (and the
+  // bleep tone) are audible. Built on play (a user click), which lets the
+  // audio context run.
   function ensureEditorAudio() {
     if (editorAudio.ctx || editorAudio.failed || !IS_TAURI) return editorAudio.ctx;
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
@@ -1249,24 +1395,141 @@
       gainL.connect(merger, 0, 0);
       gainR.connect(merger, 0, 1);
       merger.connect(ctx.destination);
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = 1000;
+      const bleepGain = ctx.createGain();
+      bleepGain.gain.value = 0;
+      osc.connect(bleepGain);
+      bleepGain.connect(ctx.destination);
+      osc.start();
       editorAudio.ctx = ctx;
       editorAudio.gainL = gainL;
       editorAudio.gainR = gainR;
+      editorAudio.bleepGain = bleepGain;
     } catch (_) {
       editorAudio.failed = true;
     }
     return editorAudio.ctx;
   }
 
+  // Web Audio chain for clips with app tracks: one gain per stem plus the
+  // bleep tone. The video element is muted and only drives the picture.
+  function ensureStemAudio() {
+    if (stemAudio.ctx || stemAudio.failed || !IS_TAURI || !isStemEdit()) return stemAudio.ctx;
+    const els = stemAudios();
+    if (!els.length) return null;
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) { stemAudio.failed = true; return null; }
+    try {
+      const ctx = new AudioCtor();
+      for (const el of els) {
+        const track = Number(el.dataset.track) || 0;
+        const gain = ctx.createGain();
+        gain.gain.value = 0;
+        const source = ctx.createMediaElementSource(el);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        stemAudio.gains[track] = gain;
+      }
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = 1000;
+      const bleepGain = ctx.createGain();
+      bleepGain.gain.value = 0;
+      osc.connect(bleepGain);
+      bleepGain.connect(ctx.destination);
+      osc.start();
+      stemAudio.ctx = ctx;
+      stemAudio.osc = osc;
+      stemAudio.bleepGain = bleepGain;
+    } catch (_) {
+      stemAudio.failed = true;
+    }
+    return stemAudio.ctx;
+  }
+
+  function teardownStemAudio() {
+    for (const el of stemAudios()) { try { el.pause(); el.removeAttribute('src'); el.load(); } catch (_) { /* ignore */ } }
+    const host = $('#stem-audios');
+    if (host) host.innerHTML = '';
+    const old = stemAudio.ctx;
+    stemAudio.ctx = null; stemAudio.gains = {}; stemAudio.osc = null; stemAudio.bleepGain = null; stemAudio.failed = false;
+    if (old) { try { const pending = old.close(); if (pending && pending.catch) pending.catch(() => {}); } catch (_) { /* ignore */ } }
+  }
+
+  async function loadStemPreviews(clipId) {
+    const edit = state.edit;
+    const token = ++edit.stemToken;
+    try {
+      const list = await invoke('preview_stems', { id: clipId });
+      if (state.edit !== edit || edit.stemToken !== token || edit.clipId !== clipId) return;
+      const byTrack = new Map((Array.isArray(list) ? list : []).map((item) => [Number(item.track), item]));
+      for (const stem of edit.stems) {
+        const found = byTrack.get(stem.track);
+        if (found && found.path) stem.path = found.path;
+      }
+      const withAudio = edit.stems.filter((stem) => stem.path);
+      if (!withAudio.length) return;
+      teardownStemAudio();
+      setHTML($('#stem-audios'), withAudio.map((stem) => `<audio data-track="${stem.track}" preload="auto" src="${esc(mediaUrl(stem.path))}"></audio>`).join(''));
+      // The preview context is built on the next play click, once the files exist.
+      applyEditorAudio();
+    } catch (_) {
+      // Preview stays silent; the mixer levels still apply when saving.
+    }
+  }
+
+  function bleepAt(ms) {
+    return state.edit.bleeps.some((bleep) => ms >= bleep.start && ms <= bleep.end);
+  }
+
+  // A bleep replaces the sound: while the playhead is over a bleep, the
+  // preview is silent under a 1 kHz tone (this matches the saved copy).
+  function updateBleepPreview(sourceMs) {
+    const edit = state.edit;
+    const on = !!edit.playing && !edit.muted && bleepAt(sourceMs);
+    if (isStemEdit()) {
+      for (const [track, gain] of Object.entries(stemAudio.gains)) {
+        try { gain.gain.value = edit.muted || on ? 0 : stemGainValue(Number(track)); } catch (_) { /* ignore */ }
+      }
+      if (stemAudio.bleepGain) { try { stemAudio.bleepGain.gain.value = on ? 0.25 : 0; } catch (_) { /* ignore */ } }
+      if (editorAudio.bleepGain) { try { editorAudio.bleepGain.gain.value = 0; } catch (_) { /* ignore */ } }
+      return;
+    }
+    if (editorAudio.ctx) {
+      const [gainLeft, gainRight] = editorGains();
+      try {
+        editorAudio.gainL.gain.value = edit.muted || on ? 0 : gainLeft;
+        editorAudio.gainR.gain.value = edit.muted || on ? 0 : gainRight;
+        if (editorAudio.bleepGain) editorAudio.bleepGain.gain.value = on ? 0.25 : 0;
+      } catch (_) { /* ignore */ }
+    }
+    if (stemAudio.bleepGain) { try { stemAudio.bleepGain.gain.value = 0; } catch (_) { /* ignore */ } }
+  }
+
   function applyEditorAudio() {
     const video = $('#clip-video');
     if (!video) return;
     const edit = state.edit;
-    video.muted = !!edit.muted;
+    const stems = isStemEdit();
+    // With app tracks the video element stays muted; the stem players carry the sound.
+    video.muted = stems ? true : !!edit.muted;
+    if (stems) {
+      if (editorAudio.ctx) {
+        try { editorAudio.gainL.gain.value = 0; editorAudio.gainR.gain.value = 0; } catch (_) { /* ignore */ }
+      }
+      for (const [track, gain] of Object.entries(stemAudio.gains)) {
+        try { gain.gain.value = edit.muted ? 0 : stemGainValue(Number(track)); } catch (_) { /* ignore */ }
+      }
+      for (const el of stemAudios()) {
+        try { el.volume = 1; el.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
+      }
+      updateBleepPreview(edit.previewTime);
+      return;
+    }
     if (editorAudio.ctx) {
-      const [gainLeft, gainRight] = editorGains();
-      editorAudio.gainL.gain.value = edit.muted ? 0 : gainLeft;
-      editorAudio.gainR.gain.value = edit.muted ? 0 : gainRight;
+      updateBleepPreview(edit.previewTime);
       try { video.volume = 1; } catch (_) { /* ignore */ }
       return;
     }
@@ -1276,9 +1539,8 @@
 
   function resumeEditorAudio() {
     if (!IS_TAURI) return;
-    const ctx = ensureEditorAudio();
-    if (!ctx) return;
-    if (ctx.state === 'suspended') {
+    const ctx = isStemEdit() ? ensureStemAudio() : ensureEditorAudio();
+    if (ctx && ctx.state === 'suspended') {
       try {
         const pending = ctx.resume();
         if (pending && pending.catch) pending.catch(() => {});
@@ -1287,7 +1549,38 @@
     applyEditorAudio();
   }
 
+  function syncStemAudio(playing, sourceMs) {
+    const edit = state.edit;
+    if (!IS_TAURI || !isStemEdit()) return;
+    if (playing && !stemAudio.ctx) {
+      // Build the Web Audio chain first: stems must never play at full level
+      // without their mixer gains. If the files are not ready, wait for a tick.
+      const ctx = ensureStemAudio();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        try {
+          const pending = ctx.resume();
+          if (pending && pending.catch) pending.catch(() => {});
+        } catch (_) { /* ignore */ }
+      }
+    }
+    for (const el of stemAudios()) {
+      try {
+        el.playbackRate = Number(edit.speed) || 1;
+        if (playing) {
+          if (Math.abs(el.currentTime - sourceMs / 1000) > 0.12) el.currentTime = sourceMs / 1000;
+          if (el.paused) { const pending = el.play(); if (pending && pending.catch) pending.catch(() => {}); }
+        } else if (!el.paused) {
+          el.pause();
+        }
+      } catch (_) { /* ignore */ }
+    }
+  }
+
   function suspendEditorAudio() {
+    for (const el of stemAudios()) { try { el.pause(); } catch (_) { /* ignore */ } }
+    if (stemAudio.bleepGain) { try { stemAudio.bleepGain.gain.value = 0; } catch (_) { /* ignore */ } }
+    if (editorAudio.bleepGain) { try { editorAudio.bleepGain.gain.value = 0; } catch (_) { /* ignore */ } }
     const ctx = editorAudio.ctx;
     if (!ctx || ctx.state !== 'running') return;
     try {
@@ -1345,6 +1638,8 @@
     track.setAttribute('aria-valuetext', `${formatTrimTime(time)} of ${formatTrimTime(duration)}`);
     setText($('#timeline-current'), formatTrimTime(time));
     setText($('#timeline-total'), formatTrimTime(duration));
+    const split = $('#edit-split');
+    if (split) split.disabled = edit.busy || !pieceAt(edit.previewTime);
   }
 
   function updatePlayButton() {
@@ -1355,15 +1650,67 @@
     if (icon) icon.setAttribute('href', playing ? '#i-pause' : '#i-play');
     const button = $('#edit-play');
     button.setAttribute('aria-label', playing ? 'Pause preview' : 'Play the selection');
-    button.disabled = edit.busy || (edit.end - edit.start) < 500;
+    button.disabled = edit.busy || keptTotalMs() < EDIT_MIN_RANGE_MS;
+  }
+
+  function editPiece() {
+    return state.edit.pieces.find((piece) => piece.id === state.edit.selectedPiece) || null;
+  }
+
+  function pieceAt(ms) {
+    const pieces = state.edit.pieces;
+    const hit = pieces.find((piece) => ms >= piece.start && ms < piece.end);
+    if (hit) return hit;
+    const last = pieces[pieces.length - 1];
+    return last && ms >= last.start && ms <= last.end ? last : null;
+  }
+
+  function keptTotalMs() {
+    return state.edit.pieces.reduce((sum, piece) => sum + Math.max(0, piece.end - piece.start), 0);
+  }
+
+  function renderTimelinePieces() {
+    const edit = state.edit;
+    const duration = Math.max(1, edit.duration);
+    const pct = (value) => clamp((value / duration) * 100, 0, 100);
+    const pieces = $('#timeline-pieces');
+    if (pieces) {
+      setHTML(pieces, edit.pieces.map((piece, index) => `<span class="timeline-piece${piece.id === edit.selectedPiece ? ' is-selected' : ''}" style="left:${pct(piece.start)}%;width:${Math.max(0, pct(piece.end) - pct(piece.start))}%" title="Piece ${index + 1}: ${esc(formatTrimTime(piece.start))}–${esc(formatTrimTime(piece.end))}"></span>`).join(''));
+    }
+    const bleepLayer = $('#timeline-bleeps');
+    if (bleepLayer) {
+      setHTML(bleepLayer, edit.bleeps.map((bleep) => `<span class="timeline-bleep" style="left:${pct(bleep.start)}%;width:${Math.max(0, pct(bleep.end) - pct(bleep.start))}%"></span>`).join(''));
+    }
+  }
+
+  // Builds the per-app mixer rows for clips that have app tracks.
+  function renderTrackRows() {
+    const edit = state.edit;
+    const stems = isStemEdit();
+    const box = $('#edit-tracks');
+    const note = $('#edit-track-note');
+    const master = $('#edit-audio');
+    if (master) master.classList.toggle('is-hidden', stems);
+    if (box) setHidden(box, !stems);
+    if (note) setHidden(note, !stems);
+    if (!box) return;
+    if (!stems) { setHTML(box, ''); return; }
+    setHTML(box, edit.stems.map((stem) => `<div class="track-row" data-track-row="${stem.track}">
+      <span class="track-name" title="${esc(stem.name)}">${esc(stem.name)}</span>
+      <input class="range" id="edit-track-${stem.track}" type="range" min="0" max="200" step="5" value="100" data-track-range="${stem.track}" aria-label="${esc(stem.name)} volume">
+      <output data-track-output="${stem.track}" for="edit-track-${stem.track}">100%</output>
+      <button class="track-mute" type="button" data-track-mute="${stem.track}" aria-pressed="false" aria-label="Mute ${esc(stem.name)}" title="Mute ${esc(stem.name)}">${icon('speaker')}</button>
+    </div>`).join(''));
   }
 
   function refreshEditor() {
     const edit = state.edit;
     const duration = Math.max(1, edit.duration);
-    const start = clamp(edit.start, 0, duration);
-    const end = clamp(edit.end, start, duration);
+    const piece = editPiece();
+    const start = clamp(piece ? piece.start : 0, 0, duration);
+    const end = clamp(piece ? piece.end : duration, start, duration);
     const pct = (value) => clamp((value / duration) * 100, 0, 100);
+    renderTimelinePieces();
     const startRange = $('#trim-start');
     const endRange = $('#trim-end');
     startRange.max = String(duration);
@@ -1378,7 +1725,7 @@
     setText($('#trim-end-label'), formatTrimTime(end));
     $('#timeline-band').style.left = `${pct(start)}%`;
     $('#timeline-band').style.width = `${Math.max(0, pct(end) - pct(start))}%`;
-    for (const [selector, value, label] of [['#timeline-in', start, 'Selection start'], ['#timeline-out', end, 'Selection end']]) {
+    for (const [selector, value, label] of [['#timeline-in', start, 'Piece start'], ['#timeline-out', end, 'Piece end']]) {
       const handle = $(selector);
       handle.style.left = `${pct(value)}%`;
       handle.setAttribute('aria-label', label);
@@ -1386,7 +1733,7 @@
       handle.setAttribute('aria-valuemax', String(Math.round(duration)));
       handle.setAttribute('aria-valuenow', String(Math.round(value)));
       handle.setAttribute('aria-valuetext', formatTrimTime(value));
-      handle.setAttribute('aria-disabled', edit.busy ? 'true' : 'false');
+      handle.setAttribute('aria-disabled', edit.busy || !piece ? 'true' : 'false');
     }
     refreshTimelineUi();
 
@@ -1397,6 +1744,9 @@
     keepAudio.checked = !edit.muted;
     keepAudio.disabled = edit.busy;
 
+    const stems = isStemEdit();
+    const keptMs = keptTotalMs();
+    const validRange = keptMs >= EDIT_MIN_RANGE_MS;
     const volumePct = Math.round(clamp(Number(edit.volume) || 0, 0, 2) * 100);
     const leftPct = Math.round(clamp(Number(edit.left) || 0, 0, 2) * 100);
     const rightPct = Math.round(clamp(Number(edit.right) || 0, 0, 2) * 100);
@@ -1411,32 +1761,73 @@
     setText($('#edit-left-label'), `${leftPct}%`);
     setText($('#edit-right-label'), `${rightPct}%`);
     $('#edit-audio').classList.toggle('is-off', edit.muted || edit.busy);
+
+    // App track mixer
+    const trackBox = $('#edit-tracks');
+    if (trackBox) trackBox.classList.toggle('is-off', edit.muted || edit.busy);
+    let mutedTracks = 0;
+    for (const stem of edit.stems) {
+      const gain = stemGainValue(stem.track);
+      const pctValue = Math.round(gain * 100);
+      const row = trackBox ? $(`[data-track-row="${stem.track}"]`, trackBox) : null;
+      if (!row) continue;
+      const range = $('[data-track-range]', row);
+      const output = $('[data-track-output]', row);
+      const mute = $('[data-track-mute]', row);
+      range.value = String(pctValue);
+      range.style.setProperty('--fill', `${(pctValue / 200) * 100}%`);
+      range.setAttribute('aria-valuetext', `${pctValue}%`);
+      range.disabled = edit.busy || edit.muted;
+      setText(output, `${pctValue}%`);
+      if (gain <= 0) mutedTracks += 1;
+      row.classList.toggle('is-muted', gain <= 0 || edit.muted);
+      const iconEl = $('use', mute);
+      if (iconEl) iconEl.setAttribute('href', gain <= 0 ? '#i-bleep' : '#i-speaker');
+      mute.setAttribute('aria-pressed', gain <= 0 ? 'true' : 'false');
+      mute.disabled = edit.busy;
+      mute.title = gain <= 0 ? `Unmute ${stem.name}` : `Mute ${stem.name}`;
+      mute.setAttribute('aria-label', mute.title);
+    }
+
     const silentGain = volumePct === 0 || (leftPct === 0 && rightPct === 0);
     const channelTrimmed = leftPct !== 100 || rightPct !== 100;
     let soundHint = 'Keep the clip audio';
     if (edit.muted) soundHint = 'The new copy is silent';
+    else if (stems) soundHint = mutedTracks ? `${edit.stems.length} app tracks · ${mutedTracks} muted` : `${edit.stems.length} app tracks · mixer on`;
     else if (volumePct === 0) soundHint = 'Volume is 0%, so the new copy is silent';
     else if (silentGain) soundHint = 'Both channels are 0%, so the new copy is silent';
     else if (volumePct !== 100 || channelTrimmed) soundHint = `Volume ${volumePct}% · L ${leftPct}% · R ${rightPct}%`;
     setText($('#edit-sound-hint'), soundHint);
 
-    const validRange = end - start >= EDIT_MIN_RANGE_MS;
-    const outMs = (end - start) / (Number(edit.speed) || 1);
-    const parts = [`${formatTrimTime(start)}–${formatTrimTime(end)}`, `${formatTrimTime(outMs)} at ${speedLabel(edit.speed)}`];
+    // Bleep list
+    const bleepBox = $('#edit-bleep-box');
+    if (bleepBox) {
+      setHidden(bleepBox, edit.bleeps.length === 0);
+      setHTML($('#edit-bleep-list'), edit.bleeps.slice().sort((a, b) => a.start - b.start).map((bleep) => `<span class="bleep-chip"><span>${esc(formatTrimTime(bleep.start))}–${esc(formatTrimTime(bleep.end))}</span><button class="bleep-remove" type="button" data-bleep-remove="${bleep.id}" aria-label="Remove bleep ${esc(formatTrimTime(bleep.start))} to ${esc(formatTrimTime(bleep.end))}" title="Remove bleep"${edit.busy ? ' disabled' : ''}>${icon('x')}</button></span>`).join(''));
+    }
+
+    const outMs = keptMs / (Number(edit.speed) || 1);
+    const parts = [edit.pieces.length > 1 ? `${edit.pieces.length} pieces · ${formatTrimTime(keptMs)}` : formatTrimTime(keptMs), `${formatTrimTime(outMs)} at ${speedLabel(edit.speed)}`];
     if (edit.aspect !== 'original') parts.push(`${edit.aspect} frame`);
     if (edit.look !== 'original') parts.push(EDIT_LOOK_LABELS[edit.look] || edit.look);
     if (edit.muted) parts.push('muted');
+    else if (stems) parts.push(mutedTracks ? `${edit.stems.length - mutedTracks}/${edit.stems.length} app tracks` : `${edit.stems.length} app tracks`);
     else if (silentGain) parts.push('silent');
     else {
       if (volumePct !== 100) parts.push(`volume ${volumePct}%`);
       if (channelTrimmed) parts.push(`channels L ${leftPct}% R ${rightPct}%`);
     }
+    if (edit.bleeps.length) parts.push(`${edit.bleeps.length} bleep${edit.bleeps.length === 1 ? '' : 's'}`);
+    if (!validRange) parts.push('keep at least 0.5 s');
     setText($('#edit-summary'), `New copy: ${parts.join(' · ')}`);
 
     startRange.disabled = edit.busy;
     endRange.disabled = edit.busy;
     $('#edit-set-in').disabled = edit.busy;
     $('#edit-set-out').disabled = edit.busy;
+    $('#edit-split').disabled = edit.busy || !pieceAt(edit.previewTime);
+    $('#edit-delete-piece').disabled = edit.busy || edit.pieces.length <= 1;
+    $('#edit-add-bleep').disabled = edit.busy || !piece;
     $('#edit-reset').disabled = edit.busy;
     $('#edit-save').disabled = edit.busy || !validRange;
     updatePlayButton();
@@ -1451,11 +1842,74 @@
     refreshEditor();
   }
 
+  // Splits the piece under the playhead into two pieces at the playhead.
+  function splitPieceAtPlayhead() {
+    const edit = state.edit;
+    if (edit.busy) return;
+    const piece = pieceAt(edit.previewTime);
+    if (!piece) { toast('Nothing to split', 'Move the playhead onto a piece first.', 'info'); return; }
+    if (edit.pieces.length >= EDIT_MAX_PIECES) { toast('Too many pieces', 'A clip can be cut into at most 32 pieces.', 'info'); return; }
+    const time = Math.round(edit.previewTime);
+    if (time - piece.start < EDIT_MIN_PIECE_MS || piece.end - time < EDIT_MIN_PIECE_MS) {
+      toast('Too close to the edge', 'Leave at least 0.1 seconds on each side of a cut.', 'info');
+      return;
+    }
+    if (edit.playing) pauseEditPlayback();
+    const right = { id: ++edit.pieceSeq, start: time, end: piece.end };
+    piece.end = time;
+    edit.pieces.splice(edit.pieces.indexOf(piece) + 1, 0, right);
+    edit.selectedPiece = right.id;
+    edit.previewTime = time;
+    refreshEditor();
+  }
+
+  // Removes the selected piece; the gap is cut out of the copy and skipped on play.
+  function deleteSelectedPiece() {
+    const edit = state.edit;
+    if (edit.busy) return;
+    if (edit.pieces.length <= 1) { toast('Keep one piece', 'A clip needs at least one piece. Use Reset to restore the full clip.', 'info'); return; }
+    const index = edit.pieces.findIndex((piece) => piece.id === edit.selectedPiece);
+    if (index < 0) return;
+    if (edit.playing) pauseEditPlayback();
+    edit.pieces.splice(index, 1);
+    const next = edit.pieces[Math.min(index, edit.pieces.length - 1)];
+    edit.selectedPiece = next.id;
+    refreshEditor();
+  }
+
+  function addBleepForSelectedPiece() {
+    const edit = state.edit;
+    if (edit.busy) return;
+    const piece = editPiece();
+    if (!piece) return;
+    if (edit.muted) { toast('Sound is off', 'Turn Sound on to preview and add bleeps.', 'info'); return; }
+    if (edit.bleeps.length >= EDIT_MAX_BLEEPS) { toast('Bleep limit reached', 'A clip can have at most 16 bleeps.', 'info'); return; }
+    const start = Math.round(piece.start);
+    const end = Math.round(piece.end);
+    if (edit.bleeps.some((bleep) => bleep.start <= start && bleep.end >= end)) {
+      toast('Already bleeped', 'This piece already has a bleep over it.', 'info');
+      return;
+    }
+    edit.bleeps.push({ id: ++edit.bleepSeq, start, end });
+    updateBleepPreview(edit.previewTime);
+    refreshEditor();
+  }
+
+  function removeBleep(id) {
+    const edit = state.edit;
+    if (edit.busy) return;
+    const before = edit.bleeps.length;
+    edit.bleeps = edit.bleeps.filter((bleep) => bleep.id !== id);
+    if (edit.bleeps.length !== before) { updateBleepPreview(edit.previewTime); refreshEditor(); }
+  }
+
   function pauseEditPlayback() {
     const edit = state.edit;
     if (edit.timer) { clearInterval(edit.timer); edit.timer = 0; }
     edit.playing = false;
     if (IS_TAURI) { try { $('#clip-video').pause(); } catch (_) { /* ignore */ } }
+    syncStemAudio(false, edit.previewTime);
+    updateBleepPreview(edit.previewTime);
     updatePlayButton();
   }
 
@@ -1467,62 +1921,120 @@
     if (IS_TAURI && video.getAttribute('src')) {
       try { video.currentTime = time / 1000; } catch (_) { /* ignore */ }
     }
+    if (IS_TAURI && isStemEdit()) {
+      for (const el of stemAudios()) { try { if (!el.paused) el.pause(); el.currentTime = time / 1000; } catch (_) { /* ignore */ } }
+    }
+    updateBleepPreview(time);
+    refreshTimelineUi();
+  }
+
+  // Where play starts: the playhead when it is inside a piece, else the next piece.
+  function playbackStart() {
+    const edit = state.edit;
+    const time = edit.previewTime;
+    const piece = pieceAt(time);
+    if (piece && time < piece.end - 20) return { time, pieceId: piece.id };
+    const next = edit.pieces.find((item) => item.start > time) || edit.pieces[0];
+    if (!next && piece) return { time: piece.start, pieceId: piece.id };
+    return next ? { time: next.start, pieceId: next.id } : null;
+  }
+
+  // Runs while the preview plays: moves the playhead, skips deleted gaps, stops at
+  // the last piece, keeps app tracks in step, and gates the bleep tone.
+  function editPlaybackTick() {
+    const edit = state.edit;
+    if (!edit.playing) return;
+    const video = $('#clip-video');
+    const piece = edit.pieces.find((item) => item.id === edit.playPieceId);
+    if (!IS_TAURI || !video.getAttribute('src')) {
+      const now = performance.now();
+      const elapsed = Math.max(0, now - (edit.mockAt || now));
+      edit.mockAt = now;
+      let time = edit.previewTime + elapsed * (Number(edit.speed) || 1);
+      if (!piece) { pauseEditPlayback(); return; }
+      if (time >= piece.end) {
+        const index = edit.pieces.indexOf(piece);
+        const next = edit.pieces[index + 1];
+        if (next) { time = next.start; edit.playPieceId = next.id; edit.mockAt = now; }
+        else { edit.previewTime = piece.end; pauseEditPlayback(); refreshTimelineUi(); return; }
+      }
+      edit.previewTime = time;
+      updateBleepPreview(time);
+      refreshTimelineUi();
+      return;
+    }
+    const ms = video.currentTime * 1000;
+    if (piece && ms >= piece.end - 12) {
+      const index = edit.pieces.indexOf(piece);
+      const next = edit.pieces[index + 1];
+      if (next) {
+        try { video.currentTime = next.start / 1000; } catch (_) { /* ignore */ }
+        edit.playPieceId = next.id;
+        edit.previewTime = next.start;
+        syncStemAudio(true, next.start);
+      } else {
+        edit.previewTime = piece.end;
+        pauseEditPlayback();
+        try { video.currentTime = piece.end / 1000; } catch (_) { /* ignore */ }
+        refreshTimelineUi();
+        return;
+      }
+    } else {
+      edit.previewTime = clamp(ms, 0, edit.duration);
+      syncStemAudio(true, ms);
+    }
+    updateBleepPreview(edit.previewTime);
     refreshTimelineUi();
   }
 
   function toggleEditPlayback() {
     const edit = state.edit;
     const video = $('#clip-video');
-    if (edit.busy || edit.end - edit.start < 500) return;
+    if (edit.busy || keptTotalMs() < EDIT_MIN_RANGE_MS) return;
     if (edit.playing) { pauseEditPlayback(); return; }
-    const start = edit.start / 1000;
-    const end = edit.end / 1000;
-    if (!IS_TAURI || !video.getAttribute('src')) {
-      // Browser preview has no video: move the playhead across the selection.
-      edit.playing = true;
-      updatePlayButton();
-      const atEnd = edit.previewTime >= edit.end - 20 || edit.previewTime < edit.start;
-      const begin = atEnd ? edit.start : edit.previewTime;
-      const startAt = performance.now();
-      const wallMs = Math.max(150, (edit.end - begin) / (Number(edit.speed) || 1));
-      edit.timer = setInterval(() => {
-        const t = Math.min(1, (performance.now() - startAt) / wallMs);
-        edit.previewTime = begin + (edit.end - begin) * t;
-        refreshTimelineUi();
-        if (t >= 1) pauseEditPlayback();
-      }, 40);
-      return;
-    }
-    if (video.currentTime < start || video.currentTime >= end - 0.02) {
-      try { video.currentTime = start; } catch (_) { /* ignore */ }
-          }
-    edit.previewTime = clamp(video.currentTime * 1000, edit.start, edit.end);
-    try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
-    resumeEditorAudio();
+    const begin = playbackStart();
+    if (!begin) return;
+    edit.playPieceId = begin.pieceId;
+    edit.previewTime = begin.time;
     edit.playing = true;
+    edit.mockAt = performance.now();
+    if (IS_TAURI && video.getAttribute('src')) {
+      try { video.currentTime = begin.time / 1000; } catch (_) { /* ignore */ }
+      try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
+      resumeEditorAudio();
+      syncStemAudio(true, begin.time);
+      video.play().catch(() => { edit.playing = false; syncStemAudio(false, begin.time); updatePlayButton(); });
+    }
+    updateBleepPreview(begin.time);
+    refreshTimelineUi();
     updatePlayButton();
-    video.play().catch(() => { edit.playing = false; updatePlayButton(); });
+    if (edit.timer) clearInterval(edit.timer);
+    edit.timer = setInterval(editPlaybackTick, 60);
   }
 
-  // Moves the start or end to `rawMs`, keeping at least half a second selected.
-  // Dragging snaps to 10 ms; sliders and keys keep their own steps.
+  // Moves the start or end of the selected piece to `rawMs` without crossing
+  // its neighbours and keeping at least 0.1 seconds in the piece.
   function setEditBoundFromTime(edge, rawMs, snap) {
     const edit = state.edit;
-    if (edit.busy || !edit.duration) return;
+    const piece = editPiece();
+    if (edit.busy || !edit.duration || !piece) return;
+    const index = edit.pieces.indexOf(piece);
+    const prevEnd = index > 0 ? edit.pieces[index - 1].end : 0;
+    const nextStart = index < edit.pieces.length - 1 ? edit.pieces[index + 1].start : edit.duration;
     const time = snap ? Math.round(rawMs / 10) * 10 : Math.round(rawMs);
     if (edit.playing) pauseEditPlayback();
     if (edge === 'start') {
-      edit.start = clamp(time, 0, Math.max(0, edit.end - EDIT_MIN_RANGE_MS));
+      piece.start = clamp(time, prevEnd, Math.max(prevEnd, piece.end - EDIT_MIN_PIECE_MS));
     } else {
-      edit.end = clamp(time, Math.min(edit.duration, edit.start + EDIT_MIN_RANGE_MS), edit.duration);
+      piece.end = clamp(time, Math.min(nextStart, piece.start + EDIT_MIN_PIECE_MS), nextStart);
     }
     refreshEditor();
-    seekEdit(edge === 'start' ? edit.start : edit.end);
+    seekEdit(edge === 'start' ? piece.start : piece.end);
   }
 
   function setEditBound(edge) {
     const edit = state.edit;
-    if (edit.busy) return;
+    if (edit.busy || !editPiece()) return;
     setEditBoundFromTime(edge, Math.round(clamp(edit.previewTime, 0, edit.duration)), false);
   }
 
@@ -1530,8 +2042,10 @@
     const edit = state.edit;
     if (edit.busy) return;
     pauseEditPlayback();
-    edit.start = 0;
-    edit.end = edit.duration;
+    edit.pieces = [{ id: ++edit.pieceSeq, start: 0, end: edit.duration }];
+    edit.selectedPiece = edit.pieces[0].id;
+    edit.bleeps = [];
+    for (const stem of edit.stems) { edit.tracks[stem.track] = 1; edit.lastGains[stem.track] = 1; }
     edit.aspect = 'original';
     edit.speed = 1;
     edit.muted = false;
@@ -1540,8 +2054,10 @@
     edit.left = 1;
     edit.right = 1;
     edit.previewTime = 0;
+    edit.playPieceId = edit.pieces[0].id;
     const video = $('#clip-video');
     if (IS_TAURI && video.getAttribute('src')) { try { video.currentTime = 0; } catch (_) { /* ignore */ } }
+    seekEdit(0);
     refreshEditor();
   }
 
@@ -1549,14 +2065,20 @@
     const clip = selectedClip();
     const edit = state.edit;
     if (!clip || edit.busy) return;
-    if (edit.end - edit.start < 500) { toast('Range too short', 'Keep at least half a second in the new copy.', 'info'); return; }
+    if (keptTotalMs() < EDIT_MIN_RANGE_MS) { toast('Range too short', 'Keep at least half a second in the new copy.', 'info'); return; }
+    if (edit.pieces.length > EDIT_MAX_PIECES) { toast('Too many pieces', 'A clip can be cut into at most 32 pieces.', 'info'); return; }
+    if (edit.bleeps.length > EDIT_MAX_BLEEPS) { toast('Too many bleeps', 'Use at most 16 bleeps in one clip.', 'info'); return; }
     if (edit.playing) pauseEditPlayback();
     setEditBusy(true);
+    const stems = isStemEdit();
     try {
       const copy = await invoke('edit_clip', {
         id: clip.id,
         options: {
-          startMs: Math.round(edit.start), endMs: Math.round(edit.end),
+          startMs: Math.round(edit.pieces[0].start), endMs: Math.round(edit.pieces[edit.pieces.length - 1].end),
+          segments: edit.pieces.map((piece) => ({ startMs: Math.round(piece.start), endMs: Math.round(piece.end) })),
+          tracks: stems ? edit.stems.map((stem) => ({ track: stem.track, gain: stemGainValue(stem.track) })) : [],
+          bleeps: edit.bleeps.map((bleep) => ({ startMs: Math.round(bleep.start), endMs: Math.round(bleep.end) })),
           aspect: edit.aspect, speed: Number(edit.speed), muted: !!edit.muted, look: edit.look,
           volume: Number(edit.volume), left: Number(edit.left), right: Number(edit.right),
         },
@@ -1574,10 +2096,7 @@
 
   async function revealSelected() {
     const clip = selectedClip();
-    if (!clip) return;
-    if (!IS_TAURI) { toast('Browser preview', 'The real app opens File Explorer here.', 'info'); return; }
-    try { await invoke('reveal_clip', { id: clip.id }); }
-    catch (error) { toast('Could not open the folder', errorMessage(error), 'error'); }
+    if (clip) await revealClip(clip);
   }
 
   async function copySelectedPath() {
@@ -1594,33 +2113,12 @@
 
   async function togglePinned() {
     const clip = selectedClip();
-    if (!clip) return;
-    const next = !clip.pinned;
-    try {
-      const lib = await invoke('set_pinned', { id: clip.id, pinned: next });
-      applyLibrary(lib);
-      refreshViewerChrome();
-      toast(next ? 'Clip pinned' : 'Clip unpinned', next ? 'Glint will never remove this clip automatically.' : 'The storage limit can remove this clip when it needs space.', 'info');
-    } catch (error) { toast('Could not change the pin', errorMessage(error), 'error'); }
+    if (clip) await setClipPinned(clip.id, !clip.pinned);
   }
 
   async function deleteSelected() {
     const clip = selectedClip();
-    if (!clip) return;
-    const ok = await confirmAction({
-      title: 'Delete this clip?',
-      text: `"${clip.fileName}" will be removed from disk and from your library. This cannot be undone.`,
-      okLabel: 'Delete clip',
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      const lib = await invoke('delete_clip', { id: clip.id });
-      state.selectedClipId = null;
-      closeClipDialog();
-      applyLibrary(lib);
-      toast('Clip deleted', `${clip.fileName} was removed from your library.`, 'info');
-    } catch (error) { toast('Clip not deleted', errorMessage(error), 'error'); }
+    if (clip) await deleteClipById(clip.id);
   }
 
   /* ---------- Confirm and rename dialogs ---------- */
@@ -1647,8 +2145,8 @@
     if (resolve) resolve(value);
   }
 
-  function openRenameDialog() {
-    const clip = selectedClip();
+  function openRenameDialog(id) {
+    const clip = (id ? state.library.find((item) => item.id === id) : null) || selectedClip();
     if (!clip) return;
     state.renameClipId = clip.id;
     const input = $('#rename-input');
@@ -2152,6 +2650,7 @@
     bindCheckbox('#set-system-audio', 'systemAudio');
     bindSelect('#set-render-device', 'systemAudioDevice');
     bindCheckbox('#set-mic-enabled', 'micEnabled');
+    bindCheckbox('#set-app-mixer', 'appMixer');
     bindSelect('#set-mic-device', 'micDevice');
     bindCommittedRange('#set-system-gain', '#set-system-gain-value', 'systemAudioGain', (v) => Number((Math.round(v) / 100).toFixed(2)), (v) => `${Math.round(v)}%`);
     bindCommittedRange('#set-mic-gain', '#set-mic-gain-value', 'micGain', (v) => Number((Math.round(v) / 100).toFixed(2)), (v) => `${Math.round(v)}%`);
@@ -2266,9 +2765,11 @@
     $('#clip-dialog').addEventListener('close', () => {
       if (state.edit.timer) { clearInterval(state.edit.timer); state.edit.timer = 0; }
       state.edit.playing = false;
+      state.edit.stemToken += 1;
       const video = $('#clip-video');
       try { video.pause(); video.removeAttribute('src'); video.load(); } catch (_) { /* ignore */ }
       suspendEditorAudio();
+      teardownStemAudio();
       state.selectedClipId = null;
     });
     $('#clip-dialog').addEventListener('click', (event) => { if (event.target === $('#clip-dialog')) closeClipDialog(); });
@@ -2288,7 +2789,7 @@
     $('#clip-reveal').addEventListener('click', revealSelected);
     $('#clip-copy').addEventListener('click', copySelectedPath);
     $('#clip-pin').addEventListener('click', togglePinned);
-    $('#clip-rename').addEventListener('click', openRenameDialog);
+    $('#clip-rename').addEventListener('click', () => openRenameDialog());
     $('#clip-delete').addEventListener('click', deleteSelected);
 
     // Clip editor
@@ -2305,6 +2806,14 @@
       if ((event.button !== undefined && event.button !== 0) || state.edit.busy) return;
       scrubbing = true;
       try { timelineTrack.setPointerCapture(event.pointerId); } catch (_) { /* ignore */ }
+      const rect = timelineTrack.getBoundingClientRect();
+      const ratio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      const hit = pieceAt(ratio * state.edit.duration);
+      if (hit && hit.id !== state.edit.selectedPiece) {
+        if (state.edit.playing) pauseEditPlayback();
+        state.edit.selectedPiece = hit.id;
+        refreshEditor();
+      }
       timelineSeek(event);
     });
     timelineTrack.addEventListener('pointermove', (event) => { if (scrubbing) timelineSeek(event); });
@@ -2326,14 +2835,15 @@
     };
     const handleBoundKey = (edge, event) => {
       const edit = state.edit;
-      if (!edit.duration || edit.busy) return;
+      const piece = editPiece();
+      if (!edit.duration || edit.busy || !piece) return;
       const step = event.shiftKey ? 1000 : 100;
-      const current = edge === 'start' ? edit.start : edit.end;
+      const current = edge === 'start' ? piece.start : piece.end;
       let next;
       if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next = current - step;
       else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next = current + step;
-      else if (event.key === 'Home') next = edge === 'start' ? 0 : edit.start + EDIT_MIN_RANGE_MS;
-      else if (event.key === 'End') next = edge === 'start' ? edit.end - EDIT_MIN_RANGE_MS : edit.duration;
+      else if (event.key === 'Home') next = edge === 'start' ? 0 : piece.start + EDIT_MIN_PIECE_MS;
+      else if (event.key === 'End') next = edge === 'start' ? piece.end - EDIT_MIN_PIECE_MS : edit.duration;
       else return;
       event.preventDefault();
       event.stopPropagation();
@@ -2347,7 +2857,9 @@
         event.preventDefault();
         event.stopPropagation();
         // Keep the grab point under the pointer so the handle never jumps.
-        const current = edge === 'start' ? edit.start : edit.end;
+        const piece = editPiece();
+        if (!piece) return;
+        const current = edge === 'start' ? piece.start : piece.end;
         boundDrag = { edge, el: handle, pointerId: event.pointerId, offset: current - boundTimeAt(event) };
         handle.classList.add('is-dragging');
         if (edit.playing) pauseEditPlayback();
@@ -2409,6 +2921,32 @@
     $('#edit-play').addEventListener('click', toggleEditPlayback);
     $('#edit-set-in').addEventListener('click', () => setEditBound('start'));
     $('#edit-set-out').addEventListener('click', () => setEditBound('end'));
+    $('#edit-split').addEventListener('click', splitPieceAtPlayhead);
+    $('#edit-delete-piece').addEventListener('click', deleteSelectedPiece);
+    $('#edit-add-bleep').addEventListener('click', addBleepForSelectedPiece);
+    $('#edit-bleep-list').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-bleep-remove]');
+      if (button) removeBleep(Number(button.dataset.bleepRemove));
+    });
+    $('#edit-tracks').addEventListener('input', (event) => {
+      const input = event.target.closest('[data-track-range]');
+      if (!input || state.edit.busy) return;
+      const track = Number(input.dataset.trackRange);
+      const gain = clamp((Number(input.value) || 0) / 100, 0, 2);
+      state.edit.tracks[track] = gain;
+      if (gain > 0) state.edit.lastGains[track] = gain;
+      refreshEditor();
+    });
+    $('#edit-tracks').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-track-mute]');
+      if (!button || state.edit.busy) return;
+      const track = Number(button.dataset.trackMute);
+      const edit = state.edit;
+      const current = stemGainValue(track);
+      if (current > 0) { edit.lastGains[track] = current; edit.tracks[track] = 0; }
+      else { edit.tracks[track] = edit.lastGains[track] || 1; }
+      refreshEditor();
+    });
     $('#edit-reset').addEventListener('click', resetEditor);
     $('#edit-save').addEventListener('click', saveEditedCopy);
 
@@ -2416,12 +2954,8 @@
     video.addEventListener('timeupdate', () => {
       const edit = state.edit;
       if (!$('#clip-dialog').open || !IS_TAURI || !edit.duration) return;
+      if (edit.playing) return; // editPlaybackTick handles piece skips, app tracks, and the playhead
       edit.previewTime = clamp(video.currentTime * 1000, 0, edit.duration);
-      if (edit.playing && video.currentTime >= edit.end / 1000 - 0.01) {
-        pauseEditPlayback();
-        edit.previewTime = edit.end;
-        try { video.currentTime = edit.end / 1000; } catch (_) { /* ignore */ }
-      }
       refreshTimelineUi();
     });
     video.addEventListener('play', () => {
@@ -2429,13 +2963,23 @@
       if (!edit.duration) return;
       try { video.playbackRate = Number(edit.speed) || 1; } catch (_) { /* ignore */ }
       resumeEditorAudio();
-      if (!edit.playing) { edit.playing = true; updatePlayButton(); }
+      if (!edit.playing) {
+        edit.playing = true;
+        const piece = pieceAt(video.currentTime * 1000);
+        const start = piece || playbackStart() || edit.pieces[0];
+        edit.playPieceId = start ? start.id : 0;
+        edit.mockAt = performance.now();
+        syncStemAudio(true, video.currentTime * 1000);
+        if (edit.timer) clearInterval(edit.timer);
+        edit.timer = setInterval(editPlaybackTick, 60);
+        updatePlayButton();
+      }
     });
     video.addEventListener('pause', () => {
-      if (state.edit.playing) { state.edit.playing = false; updatePlayButton(); }
+      if (state.edit.playing) pauseEditPlayback();
     });
     video.addEventListener('ended', () => {
-      if (state.edit.playing) { state.edit.playing = false; updatePlayButton(); }
+      if (state.edit.playing) pauseEditPlayback();
     });
     window.addEventListener('resize', () => { if ($('#clip-dialog').open) fitPreviewFrame(); });
 
@@ -2464,14 +3008,50 @@
       if (event.target.closest('[data-tauri-drag-region]')) { appWindow().toggleMaximize().catch(() => {}); }
     });
 
+    // Card actions menu
+    const clipMenu = $('#clip-menu');
+    clipMenu.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-menu-action]');
+      if (item) runCardAction(item.dataset.menuAction);
+    });
+    clipMenu.addEventListener('keydown', (event) => {
+      const items = $$('.clip-menu-item', clipMenu);
+      const index = items.indexOf(document.activeElement);
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (!items.length) return;
+        const next = event.key === 'ArrowDown' ? (index + 1 + items.length) % items.length : (index - 1 + items.length) % items.length;
+        items[next].focus();
+      } else if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        if (items.length) items[event.key === 'Home' ? 0 : items.length - 1].focus();
+      } else if (event.key === 'Escape' || event.key === 'Tab') {
+        event.preventDefault();
+        closeCardMenu(true);
+      }
+    });
+    window.addEventListener('resize', () => closeCardMenu());
+    window.addEventListener('scroll', () => closeCardMenu(), true);
+
     // Global keys and delegated clicks
     window.addEventListener('keydown', handleHotkeyKeydown, true);
     document.addEventListener('click', (event) => {
       const routeEl = event.target.closest('[data-route]');
       if (routeEl) { go(routeEl.dataset.route); return; }
-      const card = event.target.closest('.clip-card');
+      const menuBtn = event.target.closest('[data-clip-menu]');
+      if (menuBtn) { event.preventDefault(); event.stopPropagation(); openCardMenu(menuBtn.dataset.clipMenu, menuBtn); return; }
+      if (!event.target.closest('#clip-menu')) closeCardMenu();
+      const card = event.target.closest('.clip-card-main');
       if (card && card.dataset.clipId) openClipDialog(card.dataset.clipId);
     }, true);
+    document.addEventListener('contextmenu', (event) => {
+      const card = event.target.closest('.clip-card');
+      if (!card || !card.dataset.clipId) return;
+      const menuBtn = $('[data-clip-menu]', card);
+      if (!menuBtn) return;
+      event.preventDefault();
+      if (state.cardMenuId !== card.dataset.clipId) openCardMenu(card.dataset.clipId, menuBtn);
+    });
     document.addEventListener('error', (event) => {
       const img = event.target;
       if (!img || !img.classList || !img.classList.contains('clip-thumb-img') || !img.parentElement) return;

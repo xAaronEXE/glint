@@ -5,7 +5,7 @@
   const DEFAULTS = {
     bufferSeconds: 120, clipSeconds: 30, fps: 60, bitrateMbps: 16, codec: 'h264', encoder: 'auto',
     resolution: 'native', displayIndex: 0, drawCursor: true, captureBackend: 'auto',
-    systemAudio: true, systemAudioDevice: '', systemAudioGain: 1, micEnabled: false, micDevice: '', micGain: 1,
+    systemAudio: true, systemAudioDevice: '', systemAudioGain: 1, micEnabled: false, micDevice: '', micGain: 1, appMixer: true,
     saveHotkey: 'F8', toggleHotkey: '', saveFolder: '', storageCapEnabled: true, storageCapGb: 25,
     autoStart: false, startMinimized: false, startBufferOnLaunch: true, autoRecover: true,
     notifyOnSave: true, soundOnSave: true, openFolderAfterSave: false,
@@ -51,7 +51,7 @@
   }
 
   function engineSignature(c) {
-    return JSON.stringify([c.bufferSeconds, c.fps, c.bitrateMbps, c.codec, c.encoder, c.resolution, c.displayIndex, c.drawCursor, c.captureBackend, c.systemAudio, c.systemAudioDevice, c.systemAudioGain, c.micEnabled, c.micDevice, c.micGain]);
+    return JSON.stringify([c.bufferSeconds, c.fps, c.bitrateMbps, c.codec, c.encoder, c.resolution, c.displayIndex, c.drawCursor, c.captureBackend, c.systemAudio, c.systemAudioDevice, c.systemAudioGain, c.micEnabled, c.micDevice, c.micGain, c.appMixer]);
   }
 
   function mockThumb(index) {
@@ -114,18 +114,24 @@
         fileName: 'Glint_2026-12-24_21-14-08.mp4', title: 'Glint_2026-12-24_21-14-08', createdAt: now - 12 * 60 * 1000,
         durationMs: 30000, sizeBytes: Math.round(58.6 * MB), width: 2560, height: 1440, fps: 60, codec: 'h264', encoder: 'h264',
         pinned: false, thumbnail: mockThumb(0), source: 'buffer',
+        stems: [
+          { name: 'Discord', track: 1, startMs: 0, endMs: 30000 },
+          { name: 'YouTube', track: 2, startMs: 0, endMs: 30000 },
+          { name: 'Spotify', track: 3, startMs: 0, endMs: 30000 },
+          { name: 'GloryToTheHeroes', track: 4, startMs: 0, endMs: 30000 },
+        ],
       },
       {
         id: 'Glint_2026-12-24_19-02-41', path: 'C:\\Users\\Demo\\Videos\\Glint\\Glint_2026-12-24_19-02-41.mp4',
         fileName: 'Glint_2026-12-24_19-02-41.mp4', title: 'Glint_2026-12-24_19-02-41', createdAt: now - 2.4 * 3600 * 1000,
         durationMs: 60000, sizeBytes: Math.round(119.3 * MB), width: 2560, height: 1440, fps: 60, codec: 'h264', encoder: 'h264',
-        pinned: true, thumbnail: mockThumb(1), source: 'buffer',
+        pinned: true, thumbnail: mockThumb(1), source: 'buffer', stems: [],
       },
       {
         id: 'Glint_2026-12-23_16-48-05_edit', path: 'C:\\Users\\Demo\\Videos\\Glint\\Glint_2026-12-23_16-48-05_edit.mp4',
         fileName: 'Glint_2026-12-23_16-48-05_edit.mp4', title: 'Glint_2026-12-23_16-48-05_edit', createdAt: now - 26 * 3600 * 1000,
         durationMs: 18400, sizeBytes: Math.round(34.1 * MB), width: 2560, height: 1440, fps: 60, codec: 'h264', encoder: 'libx264',
-        pinned: false, thumbnail: mockThumb(2), source: 'edit',
+        pinned: false, thumbnail: mockThumb(2), source: 'edit', stems: [],
       },
     ];
 
@@ -158,7 +164,9 @@
     }
 
     function bufferEstimateBytes() {
-      const bytesPerSecond = (cfg.bitrateMbps * 1e6) / 8 + (cfg.systemAudio || cfg.micEnabled ? 24000 : 0);
+      const audioOn = cfg.systemAudio || cfg.micEnabled;
+      const rawStems = audioOn && cfg.appMixer !== false ? 7 * 192000 : 0;
+      const bytesPerSecond = (cfg.bitrateMbps * 1e6) / 8 + (audioOn ? 24000 : 0) + rawStems;
       return Math.round(bytesPerSecond * (Math.max(cfg.bufferSeconds, cfg.clipSeconds) + 8));
     }
 
@@ -201,6 +209,7 @@
         audio: live ? (cfg.systemAudio && cfg.micEnabled ? 'Desktop audio + microphone' : cfg.systemAudio ? 'Desktop audio' : cfg.micEnabled ? 'Microphone' : 'Off') : 'Off',
         sessionId: 1,
         enginePid: null,
+        keptRing: false,
         appMemoryMb: 46.2 + Math.sin(t / 5) * 0.8,
         engineMemoryMb: live ? 112.4 + Math.sin(t / 4) * 1.6 : 0,
       };
@@ -244,6 +253,11 @@
             durationMs: cfg.clipSeconds * 1000, sizeBytes: Math.round(bytesPerSecond * cfg.clipSeconds),
             width: 2560, height: 1440, fps: cfg.fps, codec: cfg.codec === 'hevc' ? 'hevc' : cfg.codec === 'av1' ? 'av1' : 'h264', encoder: cfg.codec,
             pinned: false, thumbnail: mockThumb(lib.length), source: 'buffer',
+            stems: cfg.appMixer !== false && (cfg.systemAudio || cfg.micEnabled) ? [
+              { name: 'Discord', track: 1, startMs: 0, endMs: cfg.clipSeconds * 1000 },
+              { name: 'YouTube', track: 2, startMs: 0, endMs: cfg.clipSeconds * 1000 },
+              { name: 'Game', track: 3, startMs: 0, endMs: cfg.clipSeconds * 1000 },
+            ] : [],
           };
           lib.unshift(clip);
           emit('clip-saved', clone(clip));
@@ -282,19 +296,36 @@
           emit('library-changed', clone(lib));
           return { version: 1, clips: clone(lib) };
         }
+        case 'preview_stems': {
+          const clip = lib.find((item) => item.id === args.id);
+          if (!clip) throw new Error('That clip is no longer in the library.');
+          // Browser preview has no WAV files: the mixer rows still work.
+          return (clip.stems || []).map((s) => ({ track: s.track, name: s.name, path: '' }));
+        }
         case 'edit_clip': {
           const clip = lib.find((item) => item.id === args.id);
           if (!clip) throw new Error('That clip is no longer in the library.');
           const o = args.options || {};
-          const start = Math.max(0, Number(o.startMs) || 0);
-          const end = Number(o.endMs) > 0 ? Math.min(Number(o.endMs), clip.durationMs) : clip.durationMs;
-          if (end - start < 500) throw new Error('Choose a range of at least half a second.');
+          const rawSegments = Array.isArray(o.segments) && o.segments.length
+            ? o.segments.map((s) => ({
+              start: Math.max(0, Math.min(clip.durationMs, Number(s.startMs) || 0)),
+              end: Number(s.endMs) > 0 ? Math.min(clip.durationMs, Number(s.endMs)) : clip.durationMs,
+            })).filter((s) => s.end - s.start >= 50).sort((a, b) => a.start - b.start)
+            : [{
+              start: Math.max(0, Number(o.startMs) || 0),
+              end: Number(o.endMs) > 0 ? Math.min(Number(o.endMs), clip.durationMs) : clip.durationMs,
+            }];
+          for (let i = 1; i < rawSegments.length; i += 1) {
+            if (rawSegments[i].start < rawSegments[i - 1].end) throw new Error('Pieces cannot overlap. Move one of them first.');
+          }
+          const kept = rawSegments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
+          if (kept < 500) throw new Error('Keep at least half a second of video.');
           await sleep(1100);
           const created = Date.now();
           const stamp = new Date(created).toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
           const stem = 'Glint_' + stamp + '_edit';
           const speed = [0.5, 1, 1.5, 2].includes(Number(o.speed)) ? Number(o.speed) : 1;
-          const durationMs = Math.max(1, Math.round((end - start) / speed));
+          const durationMs = Math.max(1, Math.round(kept / speed));
           const ratio = { '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '4:5': 4 / 5 }[o.aspect];
           let width = clip.width, height = clip.height;
           if (ratio && width > 0 && height > 0) {
@@ -305,11 +336,33 @@
           const volume = gain(o.volume);
           const left = gain(o.left);
           const right = gain(o.right);
-          const silent = !!o.muted || (volume * left <= 0.0001 && volume * right <= 0.0001);
-          const audioBytes = silent ? 0 : Math.round((24000 * durationMs) / 1000);
+          const sourceStems = Array.isArray(clip.stems) ? clip.stems : [];
+          const stemMode = sourceStems.length > 0;
+          const tracks = stemMode ? sourceStems.map((s) => ({
+            track: s.track,
+            gain: gain((Array.isArray(o.tracks) ? o.tracks : []).find((t) => Number(t.track) === Number(s.track))?.gain ?? 1),
+          })) : [];
+          const overlapKeep = (list) => {
+            const out = [];
+            for (const bleep of list) {
+              const startB = Math.max(0, Math.min(clip.durationMs, Number(bleep.startMs) || 0));
+              const endB = Number(bleep.endMs) > 0 ? Math.min(clip.durationMs, Number(bleep.endMs)) : clip.durationMs;
+              for (const seg of rawSegments) {
+                const from = Math.max(startB, seg.start);
+                const to = Math.min(endB, seg.end);
+                if (to - from >= 50) out.push([from, to]);
+              }
+            }
+            return out;
+          };
+          const bleeps = o.muted ? [] : overlapKeep(Array.isArray(o.bleeps) ? o.bleeps : []);
+          const silent = stemMode ? !!o.muted : (!!o.muted || (volume * left <= 0.0001 && volume * right <= 0.0001));
+          const trackBytes = stemMode ? Math.round(((sourceStems.length * 16000) * durationMs) / 1000) : 0;
+          const audioBytes = (silent && !bleeps.length ? 0 : Math.round((24000 * durationMs) / 1000)) + trackBytes;
           const copy = {
             ...clone(clip), id: stem, title: stem, fileName: stem + '.mp4', path: paths.clipsDir + '\\' + stem + '.mp4', createdAt: created,
             durationMs, width, height, sizeBytes: Math.round((cfg.bitrateMbps * 1e6 / 8) * (durationMs / 1000)) + audioBytes, source: 'edit', encoder: 'libx264',
+            stems: stemMode ? sourceStems.map((s) => ({ name: s.name, track: s.track, startMs: 0, endMs: durationMs })) : [],
           };
           lib.unshift(copy);
           emit('library-changed', clone(lib));
