@@ -5,6 +5,7 @@ use crate::tools::hidden_command;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -515,63 +516,189 @@ fn gain_value(value: f64, default: f64) -> f64 {
     }
 }
 
-/// Stereo fold-down terms for one side: `(weight, input channel index)`.
-type MixTerms = &'static [(f64, u32)];
+/// Fold-down weight of a channel on each side before normalization: fronts at
+/// 1.0, center and surrounds at 1/sqrt(2), back and top centers at 0.5. These
+/// match FFmpeg's stereo downmix. LFE and channels FFmpeg leaves out of a
+/// stereo mix weigh nothing.
+const SIDE: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const CHANNEL_FOLD: &[(&str, f64, f64)] = &[
+    ("FL", 1.0, 0.0), ("FR", 0.0, 1.0), ("FC", SIDE, SIDE), ("LFE", 0.0, 0.0),
+    ("BL", SIDE, 0.0), ("BR", 0.0, SIDE), ("FLC", 1.0, 0.0), ("FRC", 0.0, 1.0),
+    ("BC", 0.5, 0.5), ("SL", SIDE, 0.0), ("SR", 0.0, SIDE), ("TC", 0.5, 0.5),
+    ("TFL", 1.0, 0.0), ("TFC", SIDE, SIDE), ("TFR", 0.0, 1.0), ("TBL", SIDE, 0.0),
+    ("TBC", 0.5, 0.5), ("TBR", 0.0, SIDE), ("DL", 1.0, 0.0), ("DR", 0.0, 1.0),
+    ("WL", 0.0, 0.0), ("WR", 0.0, 0.0), ("SDL", 0.0, 0.0), ("SDR", 0.0, 0.0),
+    ("LFE2", 0.0, 0.0), ("TSL", SIDE, 0.0), ("TSR", 0.0, SIDE), ("BFC", SIDE, SIDE),
+    ("BFL", 1.0, 0.0), ("BFR", 0.0, 1.0), ("SSL", 0.0, 0.0), ("SSR", 0.0, 0.0),
+    ("TTL", 0.0, 0.0), ("TTR", 0.0, 0.0), ("BIL", 1.0, 0.0), ("BIR", 0.0, 1.0),
+];
 
-/// Fold-down weights that match FFmpeg's normalized stereo downmix: front
-/// channels at 1.0, center and surround at 0.7071, scaled so each side adds up
-/// to 1. Known layouts use fixed channel indices, so the downmix happens inside
-/// the pan filter and never clips.
-fn mix_terms(layout: &str) -> Option<(MixTerms, MixTerms)> {
-    match layout.trim().to_ascii_lowercase().as_str() {
-        "mono" | "1 channels" => Some((&[(1.0, 0)], &[(1.0, 0)])),
-        "stereo" | "2 channels" | "downmix" => Some((&[(1.0, 0)], &[(1.0, 1)])),
-        "5.1" | "5.1(side)" => Some((
-            &[(0.41421, 0), (0.29289, 2), (0.29289, 4)],
-            &[(0.41421, 1), (0.29289, 2), (0.29289, 5)],
-        )),
-        "5.0" | "5.0(side)" => Some((
-            &[(0.41421, 0), (0.29289, 2), (0.29289, 3)],
-            &[(0.41421, 1), (0.29289, 2), (0.29289, 4)],
-        )),
-        "quad" | "quad(side)" => Some((
-            &[(0.58579, 0), (0.41421, 2)],
-            &[(0.58579, 1), (0.41421, 3)],
-        )),
-        "7.1" => Some((
-            &[(0.32038, 0), (0.22654, 2), (0.22654, 4), (0.22654, 6)],
-            &[(0.32038, 1), (0.22654, 2), (0.22654, 5), (0.22654, 7)],
-        )),
-        _ => None,
-    }
-}
+/// Standard FFmpeg channel layouts: name and channels in stream order, as
+/// printed by `ffmpeg -layouts`. Layouts added by FFmpeg 9 are included, and
+/// older names such as 5.1.2 keep working because back and side channels fold
+/// down the same way.
+const LAYOUTS: &[(&str, &str)] = &[
+    ("mono", "FC"),
+    ("stereo", "FL+FR"),
+    ("2.1", "FL+FR+LFE"),
+    ("3.0", "FL+FR+FC"),
+    ("3.0(back)", "FL+FR+BC"),
+    ("4.0", "FL+FR+FC+BC"),
+    ("quad", "FL+FR+BL+BR"),
+    ("quad(side)", "FL+FR+SL+SR"),
+    ("3.1", "FL+FR+FC+LFE"),
+    ("5.0", "FL+FR+FC+BL+BR"),
+    ("5.0(side)", "FL+FR+FC+SL+SR"),
+    ("4.1", "FL+FR+FC+LFE+BC"),
+    ("5.1", "FL+FR+FC+LFE+BL+BR"),
+    ("5.1(side)", "FL+FR+FC+LFE+SL+SR"),
+    ("6.0", "FL+FR+FC+BC+SL+SR"),
+    ("6.0(front)", "FL+FR+FLC+FRC+SL+SR"),
+    ("3.1.2", "FL+FR+FC+LFE+TFL+TFR"),
+    ("hexagonal", "FL+FR+FC+BL+BR+BC"),
+    ("6.1", "FL+FR+FC+LFE+BC+SL+SR"),
+    ("6.1(back)", "FL+FR+FC+LFE+BL+BR+BC"),
+    ("6.1(front)", "FL+FR+LFE+FLC+FRC+SL+SR"),
+    ("7.0", "FL+FR+FC+BL+BR+SL+SR"),
+    ("7.0(front)", "FL+FR+FC+FLC+FRC+SL+SR"),
+    ("7.1", "FL+FR+FC+LFE+BL+BR+SL+SR"),
+    ("7.1(wide)", "FL+FR+FC+LFE+BL+BR+FLC+FRC"),
+    ("7.1(wide-side)", "FL+FR+FC+LFE+FLC+FRC+SL+SR"),
+    ("5.1.2", "FL+FR+FC+LFE+SL+SR+TFL+TFR"),
+    ("5.1.2(back)", "FL+FR+FC+LFE+BL+BR+TFL+TFR"),
+    ("octagonal", "FL+FR+FC+BL+BR+BC+SL+SR"),
+    ("cube", "FL+FR+BL+BR+TFL+TFR+TBL+TBR"),
+    ("5.1.4", "FL+FR+FC+LFE+SL+SR+TFL+TFR+TBL+TBR"),
+    ("5.1.6", "FL+FR+FC+LFE+SL+SR+TC+TFL+TFC+TFR+TBL+TBR"),
+    ("7.1.2", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR"),
+    ("7.1.4", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBL+TBR"),
+    ("7.1.6", "FL+FR+FC+LFE+BL+BR+SL+SR+TC+TFL+TFC+TFR+TBL+TBR"),
+    ("7.2.3", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBC+LFE2"),
+    ("9.1.4", "FL+FR+FC+LFE+BL+BR+FLC+FRC+SL+SR+TFL+TFR+TBL+TBR"),
+    ("9.1.6", "FL+FR+FC+LFE+BL+BR+FLC+FRC+SL+SR+TFL+TFR+TBL+TBR+TSL+TSR"),
+    ("hexadecagonal", "FL+FR+FC+BL+BR+BC+SL+SR+TFL+TFC+TFR+TBL+TBC+TBR+WL+WR"),
+    ("binaural", "BIL+BIR"),
+    ("downmix", "DL+DR"),
+    ("22.2", "FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+TBC+TBR+LFE2+TSL+TSR+BFC+BFL+BFR"),
+];
 
-fn pan_side(gain: f64, terms: MixTerms) -> String {
-    terms
+/// Stereo fold-down weights for a channel name.
+fn channel_fold(name: &str) -> Option<(f64, f64)> {
+    CHANNEL_FOLD
         .iter()
-        .map(|(weight, channel)| format!("{:.5}*c{}", weight * gain, channel))
-        .collect::<Vec<_>>()
-        .join("+")
+        .find(|(known, _, _)| name.eq_ignore_ascii_case(known))
+        .map(|&(_, left, right)| (left, right))
 }
 
-/// Applies the left and right gains with a stereo `pan`. Known layouts fold down
-/// to stereo with fixed weights; other layouts let FFmpeg mix to stereo first.
-fn gain_filter(layout: &str, gain_left: f64, gain_right: f64) -> String {
-    match mix_terms(layout) {
-        Some((left, right)) => format!(
-            "pan=stereo|c0={}|c1={}",
-            pan_side(gain_left, left),
-            pan_side(gain_right, right)
-        ),
-        None => format!(
-            "aformat=channel_layouts=stereo,pan=stereo|c0={gain_left:.4}*c0|c1={gain_right:.4}*c1"
-        ),
+const MAX_CHANNELS: usize = 64;
+
+/// Returns the stereo fold-down weights of a layout's channels in stream
+/// order: a standard layout name from `LAYOUTS`, or a custom list such as
+/// `FL+FR+FC+BC` as FFmpeg prints it. Custom lists skip channel names this
+/// fold-down does not use, the same way FFmpeg's own stereo mix drops them.
+fn layout_weights(layout: &str) -> Option<([(f64, f64); MAX_CHANNELS], usize)> {
+    let name = layout.trim();
+    let (list, custom) = match LAYOUTS.iter().find(|(known, _)| name.eq_ignore_ascii_case(known)) {
+        Some(&(_, list)) => (list, false),
+        None if name.contains('+') => (name, true),
+        None => return None,
+    };
+    let mut weights = [(0.0, 0.0); MAX_CHANNELS];
+    let mut len = 0;
+    for token in list.split('+') {
+        match channel_fold(token.trim()) {
+            Some(pair) => {
+                if len == MAX_CHANNELS {
+                    return None;
+                }
+                weights[len] = pair;
+                len += 1;
+            }
+            None if custom => {}
+            None => return None,
+        }
     }
+    (len > 0).then_some((weights, len))
+}
+
+/// Writes one side of the pan filter. Weights are cut down to steps of
+/// 1/100000, so a side never adds up to more than 1.0 at full gain. An exact
+/// 1.0 is cut to 0.99999: `pan` sends a matrix of only 0s and 1s through a
+/// channel-map path that rejects some layouts (binaural, for example), while
+/// the matrix path used for every other weight accepts them all.
+fn push_fold(out: &mut String, weights: &[(f64, f64)], gain: f64, mono: bool, left: bool) {
+    let mut first = true;
+    for (index, &(l, r)) in weights.iter().enumerate() {
+        let weight = if mono {
+            1.0
+        } else if left {
+            l
+        } else {
+            r
+        };
+        if weight <= 0.0 {
+            continue;
+        }
+        if !first {
+            out.push('+');
+        }
+        first = false;
+        let mut units = (weight * gain * 100_000.0 + 1e-6).floor() as u32;
+        if units == 100_000 {
+            units = 99_999;
+        }
+        let _ = write!(out, "{:.5}*c{index}", units as f64 / 100_000.0);
+    }
+    if first {
+        out.push_str("0.00000*c0");
+    }
+}
+
+/// Fallback for layouts this code cannot name: FFmpeg's own stereo downmix,
+/// forced to normalize (`rematrix_maxval=1`) inside the filter graph so the
+/// input trims still run first, then the left and right gains.
+fn resample_gain_filter(gain_left: f64, gain_right: f64) -> String {
+    format!(
+        "aresample=ochl=stereo:rematrix_maxval=1,pan=stereo|c0={gain_left:.4}*c0|c1={gain_right:.4}*c1"
+    )
+}
+
+/// Builds the stereo fold-down and channel gains for the audio filter chain.
+///
+/// Standard and custom layouts fold down in one `pan` filter, with weights
+/// from `CHANNEL_FOLD` scaled so the left and right sides each add up to 1.0.
+/// A full-scale mix on every channel therefore stays at full scale, and the
+/// left and right gains then set the final level. Mono plays at full level on
+/// both sides. Unknown layouts fall back to a normalized `aresample`.
+fn gain_filter(layout: &str, gain_left: f64, gain_right: f64) -> String {
+    let Some((weights, len)) = layout_weights(layout) else {
+        return resample_gain_filter(gain_left, gain_right);
+    };
+    let weights = &weights[..len];
+    let mono = len == 1;
+    let (mut left_sum, mut right_sum) = (0.0, 0.0);
+    for &(l, r) in weights {
+        left_sum += if mono { 1.0 } else { l };
+        right_sum += if mono { 1.0 } else { r };
+    }
+    // Scale down only: a fold-down never gets louder than its loudest channel.
+    let peak = left_sum.max(right_sum);
+    if peak <= 0.0 {
+        return resample_gain_filter(gain_left, gain_right);
+    }
+    let norm = if peak > 1.0 { 1.0 / peak } else { 1.0 };
+    let mut out = String::with_capacity(32 + len * 16);
+    out.push_str("pan=stereo|c0=");
+    push_fold(&mut out, weights, norm * gain_left, mono, true);
+    out.push_str("|c1=");
+    push_fold(&mut out, weights, norm * gain_right, mono, false);
+    out
 }
 
 /// Builds the audio filter chain for an edited copy. Channel gains apply to
-/// stereo, mono, and common surround layouts through `gain_filter`. The preview
-/// uses the same gains through Web Audio in `ui/app.js`.
+/// every layout through `gain_filter`, which folds multichannel audio down to
+/// stereo at a level-safe scale. The preview uses the same gains through Web
+/// Audio in `ui/app.js`.
 fn audio_filters(speed: f64, layout: &str, gain_left: f64, gain_right: f64) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if (gain_left - 1.0).abs() > 0.0005 || (gain_right - 1.0).abs() > 0.0005 {
@@ -1124,4 +1251,238 @@ pub fn edit_clip(shared: &Arc<Shared>, id: &str, options: &EditOptions) -> Resul
     shared.log(format!("Saved an edited copy: {}", clip.file_name));
     emit_library(shared);
     Ok(clip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(weight, input channel index)` for one side of a pan filter.
+    type Terms = Vec<(f64, usize)>;
+
+    /// Reads a generated `pan=stereo|c0=...|c1=...` filter into per-side terms.
+    fn pan_terms(filter: &str) -> (Terms, Terms) {
+        let rest = filter
+            .strip_prefix("pan=stereo|c0=")
+            .unwrap_or_else(|| panic!("not a pan filter: {filter}"));
+        let (left, right) = rest
+            .split_once("|c1=")
+            .unwrap_or_else(|| panic!("missing c1: {filter}"));
+        let parse = |side: &str| -> Terms {
+            side.split('+')
+                .map(|term| {
+                    let (weight, channel) = term
+                        .split_once("*c")
+                        .unwrap_or_else(|| panic!("bad term: {term}"));
+                    (
+                        weight.parse::<f64>().unwrap_or_else(|_| panic!("bad weight: {weight}")),
+                        channel.parse::<usize>().unwrap_or_else(|_| panic!("bad channel: {channel}")),
+                    )
+                })
+                .collect()
+        };
+        (parse(left), parse(right))
+    }
+
+    fn sum(terms: &[(f64, usize)]) -> f64 {
+        terms.iter().map(|(weight, _)| weight).sum()
+    }
+
+    #[test]
+    fn channel_weights_match_ffmpeg_stereo_downmix() {
+        const S: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        // FFmpeg 9's stereo downmix weight for every channel position.
+        let expected = [
+            ("FL", 1.0, 0.0), ("FR", 0.0, 1.0), ("FC", S, S), ("LFE", 0.0, 0.0),
+            ("BL", S, 0.0), ("BR", 0.0, S), ("FLC", 1.0, 0.0), ("FRC", 0.0, 1.0),
+            ("BC", 0.5, 0.5), ("SL", S, 0.0), ("SR", 0.0, S), ("TC", 0.5, 0.5),
+            ("TFL", 1.0, 0.0), ("TFC", S, S), ("TFR", 0.0, 1.0), ("TBL", S, 0.0),
+            ("TBC", 0.5, 0.5), ("TBR", 0.0, S), ("DL", 1.0, 0.0), ("DR", 0.0, 1.0),
+            ("WL", 0.0, 0.0), ("WR", 0.0, 0.0), ("SDL", 0.0, 0.0), ("SDR", 0.0, 0.0),
+            ("LFE2", 0.0, 0.0), ("TSL", S, 0.0), ("TSR", 0.0, S), ("BFC", S, S),
+            ("BFL", 1.0, 0.0), ("BFR", 0.0, 1.0), ("SSL", 0.0, 0.0), ("SSR", 0.0, 0.0),
+            ("TTL", 0.0, 0.0), ("TTR", 0.0, 0.0), ("BIL", 1.0, 0.0), ("BIR", 0.0, 1.0),
+        ];
+        assert_eq!(expected.len(), CHANNEL_FOLD.len());
+        for (name, left, right) in expected {
+            assert_eq!(channel_fold(name), Some((left, right)), "{name}");
+            assert_eq!(
+                channel_fold(&name.to_ascii_lowercase()),
+                Some((left, right)),
+                "{name} in lowercase"
+            );
+        }
+        for (name, _, _) in CHANNEL_FOLD {
+            assert!(
+                expected.iter().any(|(known, ..)| known.eq_ignore_ascii_case(name)),
+                "channel {name} is not pinned by this test"
+            );
+        }
+        assert_eq!(channel_fold("ZZ"), None);
+    }
+
+    #[test]
+    fn layout_table_is_consistent() {
+        for (index, (name, list)) in LAYOUTS.iter().enumerate() {
+            for (other, _) in &LAYOUTS[index + 1..] {
+                assert!(!name.eq_ignore_ascii_case(other), "duplicate layout {name}");
+            }
+            let (_, len) = layout_weights(name).expect("known layout");
+            assert_eq!(len, list.split('+').count(), "{name}: channel count");
+        }
+        for (index, (name, _, _)) in CHANNEL_FOLD.iter().enumerate() {
+            for (other, _, _) in &CHANNEL_FOLD[index + 1..] {
+                assert!(!name.eq_ignore_ascii_case(other), "duplicate channel {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn standard_layouts_fold_down_level_safe() {
+        for (name, _) in LAYOUTS {
+            let (_, len) = layout_weights(name).expect("known layout");
+            let filter = gain_filter(name, 1.0, 1.0);
+            let (left, right) = pan_terms(&filter);
+            for (side, terms) in [("left", &left), ("right", &right)] {
+                let total = sum(terms);
+                assert!(total > 0.999, "{name}: {side} sum {total} ({filter})");
+                assert!(total <= 1.0, "{name}: {side} sum {total} is over 1 ({filter})");
+                let mut seen = vec![false; len];
+                for &(weight, index) in terms {
+                    assert!(index < len, "{name}: channel {index} out of {len}");
+                    assert!(!seen[index], "{name}: channel {index} used twice");
+                    assert!(weight > 0.0, "{name}: zero term for channel {index}");
+                    seen[index] = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layouts_match_ffmpeg_normalized_downmix() {
+        // Exact filters from FFmpeg 9's normalized stereo downmix, cut to five
+        // decimals so each side stays at or below 1.0.
+        let cases = [
+            (
+                "5.1",
+                "pan=stereo|c0=0.41421*c0+0.29289*c2+0.29289*c4|c1=0.41421*c1+0.29289*c2+0.29289*c5",
+            ),
+            (
+                "7.1(wide)",
+                "pan=stereo|c0=0.29289*c0+0.20710*c2+0.20710*c4+0.29289*c6|c1=0.29289*c1+0.20710*c2+0.20710*c5+0.29289*c7",
+            ),
+            (
+                "7.1(wide-side)",
+                "pan=stereo|c0=0.29289*c0+0.20710*c2+0.29289*c4+0.20710*c6|c1=0.29289*c1+0.20710*c2+0.29289*c5+0.20710*c7",
+            ),
+            (
+                "6.0",
+                "pan=stereo|c0=0.34314*c0+0.24264*c2+0.17157*c3+0.24264*c4|c1=0.34314*c1+0.24264*c2+0.17157*c3+0.24264*c5",
+            ),
+            (
+                "6.0(front)",
+                "pan=stereo|c0=0.36939*c0+0.36939*c2+0.26120*c4|c1=0.36939*c1+0.36939*c3+0.26120*c5",
+            ),
+            (
+                "3.0",
+                "pan=stereo|c0=0.58578*c0+0.41421*c2|c1=0.58578*c1+0.41421*c2",
+            ),
+            (
+                "4.0",
+                "pan=stereo|c0=0.45308*c0+0.32037*c2+0.22654*c3|c1=0.45308*c1+0.32037*c2+0.22654*c3",
+            ),
+            (
+                "cube",
+                "pan=stereo|c0=0.29289*c0+0.20710*c2+0.29289*c4+0.20710*c6|c1=0.29289*c1+0.20710*c3+0.29289*c5+0.20710*c7",
+            ),
+            (
+                "5.1.4",
+                "pan=stereo|c0=0.24264*c0+0.17157*c2+0.17157*c4+0.24264*c6+0.17157*c8|c1=0.24264*c1+0.17157*c2+0.17157*c5+0.24264*c7+0.17157*c9",
+            ),
+            (
+                "22.2",
+                "pan=stereo|c0=0.09569*c0+0.06766*c2+0.06766*c4+0.09569*c6+0.04784*c8+0.06766*c9+0.04784*c11+0.09569*c12+0.06766*c13+0.06766*c15+0.04784*c16+0.06766*c19+0.06766*c21+0.09569*c22|c1=0.09569*c1+0.06766*c2+0.06766*c5+0.09569*c7+0.04784*c8+0.06766*c10+0.04784*c11+0.06766*c13+0.09569*c14+0.04784*c16+0.06766*c17+0.06766*c20+0.06766*c21+0.09569*c23",
+            ),
+        ];
+        for (layout, expected) in cases {
+            assert_eq!(gain_filter(layout, 1.0, 1.0), expected, "{layout}");
+        }
+    }
+
+    #[test]
+    fn custom_and_unknown_layouts_stay_level_safe() {
+        // A custom list that FFmpeg's own resampler rejects (odd side count).
+        let filter = gain_filter("FL+FR+FC+BC+SL", 1.0, 1.0);
+        let (left, right) = pan_terms(&filter);
+        assert_eq!(left.len(), 4);
+        assert_eq!(right.len(), 3);
+        assert!(sum(&left) > 0.999 && sum(&left) <= 1.0, "{filter}");
+        assert!((sum(&right) - 0.75735).abs() < 0.0001, "{filter}");
+
+        // WL and WR have no stereo weight and are left out of the mix.
+        assert_eq!(
+            gain_filter("FL+FR+FC+SL+SR+WL+WR", 1.0, 1.0),
+            "pan=stereo|c0=0.41421*c0+0.29289*c2+0.29289*c3|c1=0.41421*c1+0.29289*c2+0.29289*c4"
+        );
+
+        // Unknown layouts use FFmpeg's normalized stereo mix inside the graph.
+        for layout in ["8 channels", "5 channels", "7 channels", "", "surround"] {
+            assert_eq!(
+                gain_filter(layout, 0.8, 1.2),
+                "aresample=ochl=stereo:rematrix_maxval=1,pan=stereo|c0=0.8000*c0|c1=1.2000*c1",
+                "{layout}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_trims_scale_the_fold_down() {
+        let (left, right) = pan_terms(&gain_filter("7.1(wide)", 0.5, 1.5));
+        assert!((sum(&left) - 0.5).abs() < 0.0001, "left {}", sum(&left));
+        assert!((sum(&right) - 1.5).abs() < 0.0001, "right {}", sum(&right));
+
+        // A silent side is still a valid pan expression.
+        let filter = gain_filter("6.0", 1.0, 0.0);
+        let (left, right) = pan_terms(&filter);
+        assert!(sum(&left) > 0.999 && sum(&left) <= 1.0, "{filter}");
+        assert_eq!(sum(&right), 0.0, "{filter}");
+    }
+
+    #[test]
+    fn mono_and_stereo_keep_existing_levels() {
+        assert_eq!(
+            gain_filter("mono", 0.5, 1.5),
+            "pan=stereo|c0=0.50000*c0|c1=1.50000*c0"
+        );
+        assert_eq!(
+            gain_filter("stereo", 0.4, 0.6),
+            "pan=stereo|c0=0.40000*c0|c1=0.60000*c1"
+        );
+        // Unity is 0.99999, not 1.0, so pan never uses its pure channel-map
+        // path (which rejects layouts such as binaural).
+        assert_eq!(
+            gain_filter("mono", 1.0, 1.0),
+            "pan=stereo|c0=0.99999*c0|c1=0.99999*c0"
+        );
+        assert_eq!(
+            gain_filter("stereo", 1.0, 1.0),
+            "pan=stereo|c0=0.99999*c0|c1=0.99999*c1"
+        );
+        assert_eq!(
+            gain_filter("stereo", 1.0, 0.0),
+            "pan=stereo|c0=0.99999*c0|c1=0.00000*c1"
+        );
+    }
+
+    #[test]
+    fn audio_filters_add_only_needed_stages() {
+        assert_eq!(audio_filters(1.0, "7.1(wide)", 1.0, 1.0), None);
+        assert_eq!(
+            audio_filters(1.5, "7.1(wide)", 1.0, 1.0).as_deref(),
+            Some("atempo=1.500")
+        );
+        let filter = audio_filters(2.0, "7.1(wide)", 0.8, 0.8).unwrap();
+        assert!(filter.starts_with("pan=stereo|"), "{filter}");
+        assert!(filter.ends_with(",atempo=2.000"), "{filter}");
+    }
 }

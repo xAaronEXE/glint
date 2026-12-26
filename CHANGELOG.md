@@ -2,6 +2,12 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
+## [Unreleased]
+
+### Clip editor
+
+- Channel trims now fold every multichannel layout down to stereo at a level-safe scale. Less common layouts such as 7.1 wide, 6.0, 3.0, and 4.0, and custom channel lists no longer get louder when a gain is applied. Fold-down and trims stay in one `pan` filter, and unknown layouts use FFmpeg's normalized stereo mix.
+
 ## [1.2.0] — 2026-12-25
 
 Stable release that adds timeline handles and clip audio controls to the editor.
