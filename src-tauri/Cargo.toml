@@ -1,6 +1,6 @@
 [package]
 name = "glint"
-version = "1.2.0"
+version = "1.2.1"
 description = "Instant replay clips, without the weight."
 authors = ["Glint contributors"]
 edition = "2021"

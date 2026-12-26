@@ -54,7 +54,7 @@ It was built for people who tried OBS, ShadowPlay, Medal, Outplayed, ReLive, or 
 Every release publishes `SHA256SUMS.txt`. Glint verifies the installer against that file before running an in-app update. You can also check a download yourself:
 
 ```powershell
-Get-FileHash .\Glint_1.2.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Glint_1.2.1_x64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 

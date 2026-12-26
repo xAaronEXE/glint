@@ -2,7 +2,9 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
-## [Unreleased]
+## [1.2.1] — 2026-12-26
+
+Stable release that makes channel trims level-safe for every audio layout.
 
 ### Clip editor
 

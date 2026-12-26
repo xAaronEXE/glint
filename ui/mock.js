@@ -104,7 +104,7 @@
       bufferDir: 'C:\\Users\\Demo\\AppData\\Local\\Glint\\buffer',
       logFile: 'C:\\Users\\Demo\\AppData\\Roaming\\Glint\\glint.log',
     };
-    const version = '1.2.0';
+    const version = '1.2.1';
     const repoUrl = 'https://github.com/xAaronEXE/glint';
     const now = Date.now();
 
@@ -130,7 +130,7 @@
     ];
 
     const logs = [
-      '[21:10:02] Glint 1.2.0 started. Engine: FFmpeg 7.1 essentials.',
+      '[21:10:02] Glint 1.2.1 started. Engine: FFmpeg 7.1 essentials.',
       '[21:10:02] Buffer start requested.',
       '[21:10:03] Starting buffer: NVIDIA NVENC · H.264 / Desktop Duplication / 60 fps / 16 Mbps / 120s replay / audio on',
       '[21:10:04] Buffer is live with NVIDIA NVENC and Desktop Duplication. First frames are in the ring.',
