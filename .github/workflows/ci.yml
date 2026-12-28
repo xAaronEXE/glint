@@ -31,6 +31,9 @@ jobs:
       - name: Cargo check
         working-directory: src-tauri
         run: cargo check --locked
+      - name: Replay and audio regression tests
+        working-directory: src-tauri
+        run: cargo test --locked
       - name: Clippy
         working-directory: src-tauri
         run: cargo clippy --locked -- -D warnings

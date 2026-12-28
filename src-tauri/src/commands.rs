@@ -171,7 +171,7 @@ pub fn toggle_buffer(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn save_clip(state: State<'_, AppState>, seconds: Option<u32>) -> Result<Clip, String> {
+pub async fn save_clip(state: State<'_, AppState>, seconds: Option<u32>, recover: Option<bool>) -> Result<Clip, String> {
     let shared = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (tx, rx) = mpsc::channel();
@@ -179,6 +179,7 @@ pub async fn save_clip(state: State<'_, AppState>, seconds: Option<u32>) -> Resu
             &shared,
             EngineCommand::Save {
                 seconds,
+                recover: recover.unwrap_or(false),
                 reply: tx,
             },
         )?;
@@ -197,6 +198,7 @@ pub fn trigger_save(shared: &Arc<Shared>) {
             &shared,
             EngineCommand::Save {
                 seconds: None,
+                recover: false,
                 reply: tx,
             },
         ) {

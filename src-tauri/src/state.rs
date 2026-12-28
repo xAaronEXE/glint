@@ -74,6 +74,7 @@ pub struct Shared {
     pub tools: ToolInfo,
     pub update: Mutex<Option<UpdateInfo>>,
     pub saving: AtomicU32,
+    pub last_replay: Mutex<Option<(std::path::PathBuf, f64)>>,
     pub quitting: AtomicBool,
     pub engine_tx: Mutex<Option<Sender<EngineCommand>>>,
 }
@@ -97,6 +98,7 @@ impl Shared {
             tools,
             update: Mutex::new(None),
             saving: AtomicU32::new(0),
+            last_replay: Mutex::new(None),
             quitting: AtomicBool::new(false),
             engine_tx: Mutex::new(None),
         })

@@ -554,7 +554,8 @@
       if (live) {
         setText($('#save-sub-label'), `MP4 · about ${formatBytes(clipSize)} · saves in 1–2 s`);
       } else if (kept) {
-        setText($('#save-sub-label'), `MP4 · about ${formatBytes(clipSize)} · from the last ring`);
+        setText($('#save-main-label'), 'Recover previous footage');
+        setText($('#save-sub-label'), 'Saves the last moment before capture stopped');
       } else {
         setText($('#save-sub-label'), phase === 'starting' || phase === 'recovering'
           ? 'Available as soon as the buffer is live'
@@ -1050,7 +1051,7 @@
     state.lastClipFailureAt = 0;
     renderSaveButton(state.status);
     try {
-      await invoke('save_clip', { seconds: null });
+      await invoke('save_clip', { seconds: null, recover: st.phase !== 'live' });
     } catch (error) {
       if (Date.now() - state.lastClipFailureAt > 1500) {
         state.lastClipFailureAt = Date.now();

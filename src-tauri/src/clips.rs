@@ -212,7 +212,8 @@ pub fn read_segment_list(path: &Path) -> Vec<Segment> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for line in text.lines() {
+    // Ignore an incomplete last record during an append.
+    for line in text.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
         let mut parts = line.split(',');
         let Some(file) = parts.next() else { continue };
         let Some(start) = parts.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
@@ -221,7 +222,9 @@ pub fn read_segment_list(path: &Path) -> Vec<Segment> {
         let Some(end) = parts.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
             continue;
         };
-        if end > start {
+        let Some(index) = file.strip_prefix("seg-").and_then(|s| s.strip_suffix(".mkv")) else { continue };
+        if index.len() == 6 && index.bytes().all(|b| b.is_ascii_digit())
+            && parts.next().is_none() && start >= 0.0 && end.is_finite() && end > start {
             out.push(Segment {
                 file: file.trim().to_string(),
                 start,
@@ -780,11 +783,17 @@ fn export_problem(info: &MediaProbe, expected_secs: f64, fps_hint: u32) -> Optio
     None
 }
 
-/// Waits for the segment that holds the moment of the save to close, then
-/// returns the segment list to export. Normally the open segment closes within
-/// a second. A still screen can keep it open for minutes, so after `patience`
-/// the newest closed segments are used as they are: a clip that ends a little
-/// earlier is better than no clip.
+fn saved_end(shared: &Shared, dir: &Path) -> f64 {
+    shared.last_replay.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().filter(|(path, _)| path == dir).map_or(0.0, |(_, end)| *end)
+}
+
+pub fn recovery_available(shared: &Shared, dir: &Path, csv: &Path) -> bool {
+    let saved = saved_end(shared, dir);
+    read_segment_list(csv).last().is_some_and(|seg| seg.end > saved)
+}
+
+/// Only return footage newer than the press (live) or the last save (recovery).
 fn wait_for_segments(
     mut read: impl FnMut() -> Vec<Segment>,
     quitting: impl Fn() -> bool,
@@ -793,20 +802,22 @@ fn wait_for_segments(
     poll: Duration,
 ) -> Result<Vec<Segment>, String> {
     let started = Instant::now();
-    let needed = baseline + 0.15;
+
     loop {
         if quitting() {
             return Err("Glint is closing, so the clip was not saved.".into());
         }
         let segs = read();
-        if !segs.is_empty() && segs.last().map(|s| s.end).unwrap_or(0.0) >= needed {
+        if segs.last().is_some_and(|s| s.end > baseline) {
             return Ok(segs);
         }
         if started.elapsed() >= patience {
             return if segs.is_empty() {
                 Err("The buffer has no finished footage yet. Let it run for a moment and try again.".into())
+            } else if patience.is_zero() {
+                Err("That footage has already been saved.".into())
             } else {
-                Ok(segs)
+                Err("No new replay footage arrived. Wait for capture to resume and try again.".into())
             };
         }
         thread::sleep(poll);
@@ -853,6 +864,43 @@ pub fn spawn_export(shared: Arc<Shared>, job: ExportJob) {
     });
 }
 
+fn choose_segments(run_dir: &Path, segments: &[Segment], ring_count: u32, requested_secs: u32) -> Result<Vec<Segment>, String> {
+    // One slot is still open for writing.
+    let start_at = segments.len().saturating_sub(ring_count.saturating_sub(1) as usize);
+    let recent = &segments[start_at..];
+    let mut chosen: Vec<Segment> = Vec::new();
+    let mut total = 0.0f64;
+    for seg in recent.iter().rev() {
+        let file = run_dir.join(&seg.file);
+        if !file.is_file() || fs::metadata(&file).map(|m| m.len() == 0).unwrap_or(true) {
+            if chosen.is_empty() {
+                return Err("The latest replay segment is unavailable. Please try again.".into());
+            }
+            break;
+        }
+        chosen.push(seg.clone());
+        total += seg.end - seg.start;
+        if total >= requested_secs as f64 {
+            break;
+        }
+    }
+    chosen.reverse();
+    if chosen.is_empty() {
+        return Err("The buffer has no finished footage yet. Let it run for a moment and try again.".into());
+    }
+
+    Ok(chosen)
+}
+
+fn mux_replay(ffmpeg: &str, list_path: &Path, part_path: &Path) -> std::io::Result<std::process::Output> {
+    hidden_command(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "warning", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i"])
+        .arg(list_path)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
+        .arg(part_path)
+        .output()
+}
+
 fn export_now(
     shared: &Arc<Shared>,
     run_dir: &Path,
@@ -883,7 +931,14 @@ fn export_now(
     } else {
         Duration::ZERO
     };
-    let baseline = read_segment_list(list_csv).last().map(|s| s.end).unwrap_or(0.0);
+    let saved = saved_end(shared, run_dir);
+    let baseline = if live {
+        // A transient CSV rewrite must not reset the press to time zero.
+        let current = read_segment_list(list_csv);
+        saved.max(current.last().ok_or("The replay buffer is not ready yet.")?.end)
+    } else {
+        saved
+    };
     let segments = wait_for_segments(
         || read_segment_list(list_csv),
         || shared.quitting.load(Ordering::SeqCst),
@@ -892,30 +947,7 @@ fn export_now(
         Duration::from_millis(70),
     )?;
 
-    // Only the newest `ring_count` list entries still exist on disk after wrapping.
-    let start_at = segments.len().saturating_sub(ring_count.max(4) as usize);
-    let recent = &segments[start_at..];
-    let mut chosen: Vec<Segment> = Vec::new();
-    let mut total = 0.0f64;
-    for seg in recent.iter().rev() {
-        let file = run_dir.join(&seg.file);
-        if !file.is_file() || fs::metadata(&file).map(|m| m.len() == 0).unwrap_or(true) {
-            if chosen.is_empty() {
-                continue;
-            }
-            break;
-        }
-        chosen.push(seg.clone());
-        total += seg.end - seg.start;
-        if total >= requested_secs as f64 {
-            break;
-        }
-    }
-    chosen.reverse();
-    if chosen.is_empty() {
-        return Err("The buffer has no finished footage yet. Let it run for a moment and try again.".into());
-    }
-
+    let chosen = choose_segments(run_dir, &segments, ring_count, requested_secs)?;
     let list_path = run_dir.join(format!(
         "export-{}-{}.txt",
         now_ms(),
@@ -930,15 +962,13 @@ fn export_now(
     let stem = unique_stem(&clips_dir, &clip_stem_now());
     let part_path = clips_dir.join(format!("{stem}.part.mp4"));
     let final_path = clips_dir.join(format!("{stem}.mp4"));
-    // Claim the name now so a second save in the same second takes another one.
-    fs::write(&part_path, b"").map_err(|e| format!("Could not start the clip file: {e}"))?;
+    // Never truncate an existing export if another writer claimed the name.
+    if let Err(e) = fs::File::create_new(&part_path) {
+        let _ = fs::remove_file(&list_path);
+        return Err(format!("Could not start the clip file: {e}"));
+    }
 
-    let spawned = hidden_command(&ffmpeg)
-        .args(["-hide_banner", "-loglevel", "warning", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_path)
-        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"])
-        .arg(&part_path)
-        .output();
+    let spawned = mux_replay(&ffmpeg, &list_path, &part_path);
     let _ = fs::remove_file(&list_path);
     let output = match spawned {
         Ok(output) => output,
@@ -1006,6 +1036,7 @@ fn export_now(
         format!("Could not finish the clip file: {e}")
     })?;
 
+    *shared.last_replay.lock().unwrap_or_else(|e| e.into_inner()) = Some((run_dir.to_owned(), clip_end));
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let id = stem.clone();
     let thumb_path = thumb_for(&shared.paths, &id);
@@ -2845,14 +2876,13 @@ mod tests {
     }
 
     #[test]
-    fn save_uses_closed_segments_when_no_new_segment_closes() {
+    fn live_save_requires_new_footage_and_recovery_is_single_use() {
         let seg = |end: f64| Segment {
             file: "seg-00001.mkv".into(),
             start: end - 1.0,
             end,
         };
-        // A still screen: the list never grows past the press, so after a short
-        // wait the newest closed segments are used instead of failing the save.
+        // No progress must never be reported as another successful save.
         let closed = vec![seg(9.0), seg(10.0)];
         let got = wait_for_segments(
             || closed.clone(),
@@ -2861,8 +2891,11 @@ mod tests {
             Duration::from_millis(40),
             Duration::from_millis(5),
         )
-        .expect("closed segments are used");
-        assert_eq!(got.len(), 2);
+        .expect_err("the live replay is stale");
+        assert!(got.contains("No new"));
+        let recover = |end| wait_for_segments(|| closed.clone(), || false, end, Duration::ZERO, Duration::ZERO);
+        assert_eq!(recover(0.0).unwrap().len(), 2);
+        assert!(recover(10.0).is_err());
         // A healthy ring: the next segment closes and the wait returns at once.
         let mut polls = 0;
         let got = wait_for_segments(
@@ -2901,5 +2934,54 @@ mod tests {
         )
         .expect_err("quitting");
         assert!(err.contains("closing"));
+    }
+
+    #[test]
+    fn incomplete_or_missing_tail_cannot_substitute_an_older_clip() {
+        let dir = temp_dir("tail");
+        let csv = dir.join("segments.csv");
+        fs::write(&csv, "seg-000001.mkv,1,2\n../old.mkv,2,3\nseg-000002.mkv,2,inf\nseg-000003.mkv,3,4").unwrap();
+        assert_eq!(read_segment_list(&csv).len(), 1);
+        fs::write(dir.join("seg-000001.mkv"), b"old").unwrap();
+        fs::write(&csv, "seg-000001.mkv,1,2\nseg-000002.mkv,2,3\n").unwrap();
+        assert!(choose_segments(&dir, &read_segment_list(&csv), 6, 2).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consecutive_replays_decode_different_frames_across_wraps() {
+        let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin/ffmpeg.exe");
+        let dir = temp_dir("replay");
+        let csv = dir.join("segments.csv");
+        // Each second is brighter. Run one writer through two full turns.
+        let mut writer = hidden_command(&exe)
+            .args(["-loglevel", "error", "-re", "-f", "lavfi", "-i",
+                "nullsrc=s=64x48:r=10:d=11,geq=lum='20+18*floor(T)':cb=128:cr=128",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-g", "10", "-bf", "0"])
+            .args(crate::engine::ring_args(&dir, 5))
+            .spawn().unwrap();
+        for (n, baseline) in [2.0, 8.0].into_iter().enumerate() {
+            let segments = wait_for_segments(|| read_segment_list(&csv), || false,
+                baseline, Duration::from_secs(15), Duration::from_millis(30)).unwrap();
+            assert!(segments.len() <= 4);
+            let chosen = choose_segments(&dir, &segments, 5, 2).unwrap();
+            assert_eq!(chosen.len(), 2);
+            let list = dir.join("concat.txt");
+            fs::write(&list, chosen.iter().map(|s| concat_list_line(&dir.join(&s.file))).collect::<String>()).unwrap();
+            let out = dir.join(format!("clip{n}.mp4"));
+            let mux = mux_replay(exe.to_str().unwrap(), &list, &out).unwrap();
+            assert!(mux.status.success(), "{}", String::from_utf8_lossy(&mux.stderr));
+            let decoded = hidden_command(&exe).args(["-loglevel", "error", "-i"]).arg(&out)
+                .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]).output().unwrap();
+            let frame = 64 * 48 * 3 / 2;
+            assert_eq!(decoded.stdout.len(), 20 * frame);
+            for (i, seg) in chosen.iter().enumerate() {
+                let expected = (20.0 + 18.0 * seg.start) as u8;
+                assert!(decoded.stdout[(i * 10 + 5) * frame].abs_diff(expected) <= 3);
+            }
+        }
+        assert!(writer.wait().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

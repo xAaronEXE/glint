@@ -18,6 +18,7 @@ pub enum EngineCommand {
     ApplyConfig,
     Save {
         seconds: Option<u32>,
+        recover: bool,
         reply: Sender<Result<Clip, String>>,
     },
     Shutdown(Sender<()>),
@@ -35,9 +36,18 @@ struct Progress {
     fps: f64,
     bitrate_kbps: f64,
     drop_frames: u64,
-    out_time_us: u64,
     updated: Option<Instant>,
+    input_failed: bool,
     last_line: Option<String>,
+}
+
+impl Progress {
+    fn observe_frame(&mut self, frame: u64) {
+        if frame > self.frame {
+            self.updated = Some(Instant::now());
+            self.frame = frame;
+        }
+    }
 }
 
 struct Running {
@@ -252,8 +262,6 @@ fn build_args(
     displays: &[DisplayInfo],
     run_dir: &Path,
 ) -> Result<Vec<String>, String> {
-    let list_csv = run_dir.join("segments.csv");
-    let pattern = run_dir.join("seg-%06d.mkv");
     let audio = cfg.audio_enabled();
     let display = displays.iter().find(|d| d.index == cfg.display_index);
     let scale = compute_scale(cfg, display);
@@ -366,6 +374,15 @@ fn build_args(
     // leaves the segments around it without sound or out of order.
     a.extend(["-max_interleave_delta", "0"].iter().map(|s| s.to_string()));
 
+    a.extend(ring_args(run_dir, cfg.ring_count()));
+    Ok(a)
+}
+
+// Reserve the currently open slot. Older CSV records refer to reused filenames.
+pub(crate) fn ring_args(run_dir: &Path, count: u32) -> Vec<String> {
+    let list_csv = run_dir.join("segments.csv");
+    let pattern = run_dir.join("seg-%06d.mkv");
+    let mut a = Vec::new();
     a.extend(
         [
             "-f",
@@ -380,14 +397,16 @@ fn build_args(
             &fwd(&list_csv),
             "-segment_list_type",
             "csv",
+            "-segment_list_size",
+            &(count - 1).to_string(),
             "-segment_wrap",
-            &cfg.ring_count().to_string(),
+            &count.to_string(),
         ]
         .iter()
         .map(|s| s.to_string()),
     );
     a.push(fwd(&pattern));
-    Ok(a)
+    a
 }
 
 fn spawn_reader(
@@ -409,7 +428,7 @@ fn spawn_reader(
                     "frame" => {
                         if let Ok(v) = value.parse::<u64>() {
                             let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                            p.frame = v;
+                            p.observe_frame(v);
                         }
                         is_progress = true;
                     }
@@ -433,15 +452,8 @@ fn spawn_reader(
                         }
                         is_progress = true;
                     }
-                    "out_time_us" | "out_time_ms" => {
-                        if let Ok(v) = value.parse::<i64>() {
-                            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                            p.out_time_us = v.max(0) as u64;
-                        }
-                        is_progress = true;
-                    }
-                    "progress" => {
-                        progress.lock().unwrap_or_else(|e| e.into_inner()).updated = Some(Instant::now());
+                    "out_time_us" | "out_time_ms" | "progress" => {
+                        // A heartbeat alone does not mean a new frame arrived.
                         is_progress = true;
                     }
                     // Remaining `-progress pipe:2` keys. They repeat every second and are not log events.
@@ -462,6 +474,8 @@ fn spawn_reader(
             }
             {
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.input_failed |= trimmed.contains("AcquireNextFrame failed")
+                    || trimmed.contains("Error during demuxing");
                 p.last_line = Some(trimmed.chars().take(240).collect());
             }
             shared.log(format!("ffmpeg: {trimmed}"));
@@ -523,6 +537,16 @@ fn cleanup_old_runs(shared: &Arc<Shared>, keep: &Path, also_keep: Option<&Path>)
     }
 }
 
+// The UI can change phase between rendering a button and receiving its command.
+// A request for one source must never be redirected to the other.
+fn replay_source<T>(phase: &str, recover: bool, live: Option<T>, previous: Option<T>) -> Option<T> {
+    match (phase, recover) {
+        ("live", false) => live,
+        ("recovering" | "error", true) => previous,
+        _ => None,
+    }
+}
+
 fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
     let mut desired = false;
     let mut running: Option<Running> = None;
@@ -538,7 +562,8 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
     let mut retry_at = Instant::now();
     let mut session: u64 = 0;
     let mut last_scan = Instant::now() - Duration::from_secs(1);
-    let mut available: f32 = 0.0;
+    let mut available: f64 = 0.0;
+    let mut last_closed = Instant::now();
 
     loop {
         let wait = if running.is_some() {
@@ -616,7 +641,7 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                     shared.log("Capture settings changed. Restarting the buffer.");
                 }
             }
-            Ok(EngineCommand::Save { seconds, reply }) => {
+            Ok(EngineCommand::Save { seconds, recover, reply }) => {
                 let phase = shared
                     .status
                     .read()
@@ -628,16 +653,18 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                     .unwrap_or(cfg.clip_seconds)
                     .clamp(5, 300)
                     .min(cfg.buffer_seconds.max(cfg.clip_seconds));
-                // While the buffer reconnects, save from the ring that just
-                // stopped so the moment before the hiccup is not lost.
-                let source = if live {
-                    running
-                        .as_ref()
-                        .map(|run| (run.run_dir.clone(), run.list_csv.clone()))
-                } else {
-                    None
+                // Never reinterpret a hotkey press as a recovery request.
+                if shared.saving.load(Ordering::SeqCst) != 0 {
+                    let _ = reply.send(Err("A replay is already being saved.".into()));
+                    continue;
                 }
-                .or_else(|| last_ring.clone().filter(|(dir, _)| dir.is_dir()));
+                let source = replay_source(
+                    &phase,
+                    recover,
+                    running.as_ref().map(|run| (&run.run_dir, &run.list_csv)),
+                    last_ring.as_ref().map(|(dir, csv)| (dir, csv)),
+                )
+                .map(|(dir, csv)| (dir.clone(), csv.clone()));
                 if let Some((run_dir, list_csv)) = source {
                     spawn_export(
                         shared.clone(),
@@ -652,7 +679,11 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                         },
                     );
                 } else {
-                    let message = if phase == "starting" || phase == "recovering" {
+                    let message = if recover {
+                        "The previous buffer is no longer available. Try saving a live replay."
+                    } else if last_ring.is_some() {
+                        "Capture stopped. Open Glint to recover the previous footage."
+                    } else if phase == "starting" || phase == "recovering" {
                         "The buffer is still getting ready. Try again in a moment."
                     } else {
                         "The buffer is stopped. Start it before saving a clip."
@@ -687,7 +718,9 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
         // Tell the UI when a ring is ready to save even while the buffer is not
         // live (kept through a reconnect or after a failure).
         {
-            let has_ring = last_ring.as_ref().is_some_and(|(dir, _)| dir.is_dir());
+            let has_ring = last_ring.as_ref().is_some_and(|(dir, csv)| {
+                dir.is_dir() && crate::clips::recovery_available(&shared, dir, csv)
+            });
             if let Ok(mut st) = shared.status.write() {
                 st.kept_ring = has_ring;
             }
@@ -739,7 +772,7 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
             let recovering = ever_live || failures > 0;
 
             session += 1;
-            let run_dir = shared.paths.buffer_dir.join(format!("run-{session}"));
+            let run_dir = shared.paths.buffer_dir.join(format!("run-{}-{}-{session}", std::process::id(), crate::clips::now_ms()));
             if let Err(e) = fs::create_dir_all(&run_dir) {
                 let msg = format!("Could not create the replay buffer folder ({e}).");
                 shared.log(msg.clone());
@@ -878,6 +911,7 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
 
             available = 0.0;
             last_scan = Instant::now() - Duration::from_secs(1);
+            last_closed = Instant::now();
             running = Some(Running {
                 child,
                 audio,
@@ -912,44 +946,48 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                     .unwrap_or(false)
                     || (p.frame == 0 && elapsed > Duration::from_secs(8));
 
-                if stale {
+                if p.input_failed || last_closed.elapsed() > Duration::from_secs(9) {
+                    failure = Some("Capture interrupted or no new replay segments for 9 seconds.".into());
+                } else if stale {
                     failure = Some(if p.frame == 0 {
                         "No video frames arrived. The display capture path did not start.".to_string()
                     } else {
                         "Capture stalled: the encoder stopped producing frames.".to_string()
                     });
                 } else if p.frame > 0 {
+                    if last_scan.elapsed() >= Duration::from_millis(400) {
+                        last_scan = Instant::now();
+                        if let Some(last) = read_segment_list(&run.list_csv).last() {
+                            if last.end > available {
+                                last_closed = Instant::now();
+                                available = last.end;
+                            }
+                        }
+                    }
+                    if available == 0.0 {
+                        continue;
+                    }
                     let was_live = shared
                         .status
                         .read()
                         .map(|st| st.phase == "live")
                         .unwrap_or(false);
 
+                    // Retry cleanup on the next tick if an export was reading the
+                    // previous run when the first new segment arrived.
+                    if shared.saving.load(Ordering::SeqCst) == 0 {
+                        if let Some((old, _)) = last_ring.take() {
+                            drop_ring(&old, &shared);
+                        }
+                    }
                     if !was_live {
                         ever_live = true;
                         failures = 0;
-                        // The new ring is live, so the one kept from the
-                        // previous run is no longer needed.
-                        if shared.saving.load(Ordering::SeqCst) == 0 {
-                            if let Some((old, _)) = last_ring.take() {
-                                let _ = fs::remove_dir_all(old);
-                            }
-                        }
                         shared.log(format!(
                             "Buffer is live with {} and {}. First frames are in the ring.",
                             friendly_encoder(&run.candidate.encoder),
                             capture_label(&run.candidate.backend)
                         ));
-                    }
-
-                    if last_scan.elapsed() >= Duration::from_millis(400) {
-                        last_scan = Instant::now();
-                        let segs = read_segment_list(&run.list_csv);
-                        if let Some(last) = segs.last() {
-                            available = last.end.max(0.0) as f32;
-                        } else if p.out_time_us > 0 {
-                            available = (p.out_time_us / 1_000_000) as f32;
-                        }
                     }
 
                     let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -981,8 +1019,8 @@ fn supervisor(shared: Arc<Shared>, rx: Receiver<EngineCommand>) {
                         st.bitrate_mbps = p.bitrate_kbps / 1000.0;
                         st.dropped_frames = p.drop_frames;
                         st.uptime_seconds = elapsed.as_secs();
-                        st.buffer_available_seconds = available;
-                        st.buffer_fill_percent = (available / cfg.buffer_seconds.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+                        st.buffer_available_seconds = (available as f32).min(cfg.buffer_seconds as f32);
+                        st.buffer_fill_percent = (available as f32 / cfg.buffer_seconds.max(1) as f32 * 100.0).clamp(0.0, 100.0);
                         st.engine_pid = Some(run.child.id());
                         if let Some(detail) = audio_detail {
                             st.audio = detail;
@@ -1081,5 +1119,32 @@ pub fn shutdown_and_wait(shared: &Arc<Shared>, timeout: Duration) {
     let (tx, rx) = std::sync::mpsc::channel();
     if engine_send(shared, EngineCommand::Shutdown(tx)).is_ok() {
         let _ = rx.recv_timeout(timeout);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_and_recovery_never_swap_sources() {
+        for phase in ["starting", "off", "error", "recovering"] {
+            assert_eq!(replay_source(phase, false, Some(2), Some(1)), None);
+        }
+        assert_eq!(replay_source("live", false, None, Some(1)), None);
+        assert_eq!(replay_source("live", false, Some(2), Some(1)), Some(2));
+        assert_eq!(replay_source("live", true, Some(2), Some(1)), None);
+        assert_eq!(replay_source("recovering", true, Some(2), Some(1)), Some(1));
+        assert_eq!(replay_source("error", true, None, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn repeated_frames_do_not_reset_the_watchdog() {
+        let then = Instant::now() - Duration::from_secs(12);
+        let mut progress = Progress { frame: 80, updated: Some(then), ..Default::default() };
+        progress.observe_frame(80);
+        assert_eq!(progress.updated, Some(then));
+        progress.observe_frame(81);
+        assert!(progress.updated.unwrap() > then);
     }
 }
