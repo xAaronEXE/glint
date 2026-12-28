@@ -2,6 +2,13 @@
 
 All notable changes to Glint are listed here. Versions follow semantic versioning. The Stable channel accepts versions without a suffix; the Beta channel also accepts pre-releases such as `v1.1.0-beta.1`.
 
+## [1.3.1] — 2026-12-28
+
+- Fixed repeated saves of the same moment. The replay hotkey now waits for new footage and reports a stall if capture stops advancing.
+- Use **Recover previous footage** during a reconnect or after capture fails to save the last unsaved moment once.
+- Glint now detects stalled video even when FFmpeg keeps sending status messages. Automatic recovery can switch capture methods.
+- Prevented overlapping saves and stale file references when the buffer wraps or restarts.
+
 ## [1.3.0] — 2026-12-26
 
 Stable release with per-app audio tracks, a multi-piece clip editor with bleeps, a clip card menu, and a rebuilt replay buffer save path that no longer drops, stretches, or loses clips.
